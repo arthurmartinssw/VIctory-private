@@ -54,7 +54,7 @@ fn main() {
                 sdk.display()
             );
         }
-        for dir in [profile.join("D3D12"), profile.join("deps").join("D3D12")] {
+        for dir in ["", "deps", "examples"].map(|sub| profile.join(sub).join("D3D12")) {
             std::fs::create_dir_all(&dir).expect("creating the D3D12 folder");
             for dll in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
                 if sdk.join(dll).exists() {
@@ -73,6 +73,9 @@ fn export_agility_sdk() {
         for name in ["D3D12SDKVersion", "D3D12SDKPath"] {
             println!("cargo:rustc-link-arg=/EXPORT:{name},DATA");
         }
+        // Exports from an executable: no import library to make (or log).
+        println!("cargo:rustc-link-arg=/NOIMPLIB");
+        println!("cargo:rustc-link-arg=/NOEXP");
     }
 }
 

@@ -7,5 +7,8 @@ fn main() {
         for name in ["D3D12SDKVersion", "D3D12SDKPath"] {
             println!("cargo:rustc-link-arg=/EXPORT:{name},DATA");
         }
+        // Exports from an executable: no import library to make (or log).
+        println!("cargo:rustc-link-arg=/NOIMPLIB");
+        println!("cargo:rustc-link-arg=/NOEXP");
     }
 }
