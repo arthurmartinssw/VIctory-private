@@ -61,6 +61,21 @@ mod imp {
         D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }
     }
 
+    /// Where the D3D12 runtime this process loaded is from (the Agility SDK
+    /// beside it, or the system's).
+    fn runtime() -> String {
+        use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        // SAFETY: a lookup of a module by name, and its path into our buffer.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(windows::core::w!("D3D12Core.dll")) else {
+                return "D3D12Core.dll not loaded".into();
+            };
+            let mut path = [0u16; 512];
+            let n = GetModuleFileNameW(Some(module), &mut path) as usize;
+            String::from_utf16_lossy(&path[..n])
+        }
+    }
+
     /// GB/s of `bytes` over `seconds`.
     fn rate(bytes: u64, seconds: f64) -> f64 {
         bytes as f64 / seconds / 1e9
@@ -71,6 +86,7 @@ mod imp {
         // SAFETY: device creation on the default adapter.
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        println!("D3D12 runtime: {}", runtime());
 
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
         // SAFETY: the query writes its own structure of the given size.
