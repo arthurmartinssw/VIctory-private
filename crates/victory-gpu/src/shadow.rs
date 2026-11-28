@@ -99,17 +99,26 @@ pub(crate) struct Shadow {
 /// twin at the card's speed instead of system memory across the bus (6.7
 /// GB/s on PCIe 3.0 x8 against 134 GB/s, `examples/bus_bench`); the CPU
 /// keeps working on the system memory copy (`data`, mapped). Each
-/// submission first copies what the CPU wrote there into the twins
+/// submission first brings what the CPU wrote there into the twins
 /// ([`twin_uploads`]), and after it has run, what shaders wrote (declared
 /// ranges and marked pages) comes back before anything reads it
 /// ([`twin_downloads`]). Shaders write a copy only where they declare or
 /// mark it, which copy-back already relies on.
-/// shortcut: copies of single views ([`exact`], small runs of shared
-/// buffers) have none; twin them too if they show up in the bus's time.
+///
+/// Where the host has GPU upload heaps (video memory the CPU maps: Resizable
+/// BAR, Windows 11), twins are made there and the CPU writes them directly,
+/// with no copy list; what shaders wrote still comes back by GPU copies (CPU
+/// reads of such memory are slow). Copies of single views ([`exact`]) are
+/// runs of twins of the shared buffers they are runs of.
 struct Twin {
-    /// The system memory buffer the CPU maps.
+    /// The system memory buffer the CPU maps (the copy is at `base` in it,
+    /// as in the twin).
     staging: ID3D12Resource,
+    /// Video memory it holds against the budget (none for a run of a
+    /// shared buffer, counted with the buffer).
     bytes: u64,
+    /// The twin's mapping at the copy's start, in a GPU upload heap.
+    mapped: Option<usize>,
     /// Offsets in the copy the CPU wrote since the twin last took them.
     stale: Mutex<Vec<(usize, usize)>>,
 }
@@ -149,27 +158,35 @@ static TWIN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// The copies with twins.
 static TWINNED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
-/// A twin for a copy in `staging`, within the budget.
-fn twin_for(staging: &ID3D12Resource) -> Option<(ID3D12Resource, Twin)> {
+/// A video memory buffer of `bytes` for twins, within the budget, and its
+/// mapping where it is in a GPU upload heap.
+fn video_twin(bytes: u64) -> Option<(ID3D12Resource, Option<usize>)> {
     use std::sync::atomic::Ordering::Relaxed;
-    // SAFETY: a live buffer.
-    let bytes = unsafe { staging.GetDesc() }.Width;
     let budget = twin_budget();
-    if TWIN_BYTES.fetch_add(bytes, Relaxed) + bytes > budget {
-        TWIN_BYTES.fetch_sub(bytes, Relaxed);
-        if budget > 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::info!(budget, "video memory for twins used up: later copies are read across the bus"));
-        }
+    if budget == 0 {
         return None;
     }
-    let Some(twin) = host().and_then(|h| h.video_buffer(bytes)) else {
+    if TWIN_BYTES.fetch_add(bytes, Relaxed) + bytes > budget {
+        TWIN_BYTES.fetch_sub(bytes, Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(budget, "video memory for twins used up: later copies are read across the bus"));
+        return None;
+    }
+    let Some((twin, mapped)) = host().and_then(|h| h.video_buffer(bytes)) else {
         TWIN_BYTES.fetch_sub(bytes, Relaxed);
         return None;
     };
     crate::host::name(&twin, || "title memory copy (video memory)".into());
+    Some((twin, mapped.map(|p| p as usize)))
+}
+
+/// A twin for a copy in a buffer of its own, `staging`.
+fn twin_for(staging: &ID3D12Resource) -> Option<(ID3D12Resource, Twin)> {
+    // SAFETY: a live buffer.
+    let bytes = unsafe { staging.GetDesc() }.Width;
+    let (video, mapped) = video_twin(bytes)?;
     let stale = Mutex::new(vec![(0, bytes as usize)]);
-    Some((twin, Twin { staging: staging.clone(), bytes, stale }))
+    Some((video, Twin { staging: staging.clone(), bytes, mapped, stale }))
 }
 
 /// Sorted runs `[from, to)` with those that overlap or touch joined.
@@ -239,9 +256,10 @@ fn twinned() -> Vec<Arc<Shadow>> {
     all.iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
-/// At submission, once the CPU has brought the copies up to date: a list,
-/// to run first, copying what it wrote into the twins, which it leaves in
-/// the common state for the lists after it. None when nothing changed.
+/// At submission, once the CPU has brought the copies up to date: what it
+/// wrote goes into the twins, directly where they are mapped, else by a
+/// list returned to run first, which leaves them in the common state for
+/// the lists after it. None when no list is needed.
 pub(crate) fn twin_uploads() -> Option<ID3D12CommandList> {
     if !any_twins() {
         return None;
@@ -255,8 +273,20 @@ fn uploads_of(copies: Vec<Arc<Shadow>>) -> Option<ID3D12CommandList> {
     for copy in copies {
         let Some(t) = &copy.twin else { continue };
         let stale = std::mem::take(&mut *t.stale.lock().unwrap_or_else(|e| e.into_inner()));
-        if !stale.is_empty() {
-            runs.push((copy.clone(), joined(stale)));
+        if stale.is_empty() {
+            continue;
+        }
+        let stale = joined(stale);
+        match t.mapped {
+            Some(at) => {
+                for (a, b) in stale {
+                    // SAFETY: inside both mappings (offsets in the copy); no
+                    // submission runs (one at a time, and this is before the
+                    // next starts).
+                    unsafe { std::ptr::copy_nonoverlapping(copy.data.add(a), (at + a) as *mut u8, b - a) };
+                }
+            }
+            None => runs.push((copy.clone(), stale)),
         }
     }
     if runs.is_empty() {
@@ -264,18 +294,24 @@ fn uploads_of(copies: Vec<Arc<Shadow>>) -> Option<ID3D12CommandList> {
     }
     twin_list(|list| {
         use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        use windows::core::Interface;
         for (copy, runs) in &runs {
             let Some(t) = &copy.twin else { continue };
             for &(a, b) in runs {
-                // SAFETY: an open list; both buffers hold the copy at offset 0.
-                unsafe { list.CopyBufferRegion(&copy.buffer, a as u64, &t.staging, a as u64, (b - a) as u64) };
+                let at = copy.base + a as u64;
+                // SAFETY: an open list; the copy is at `base` in both buffers.
+                unsafe { list.CopyBufferRegion(&copy.buffer, at, &t.staging, at, (b - a) as u64) };
             }
         }
         // Promoted to copy destination by the copies: back to common, from
-        // which the lists after this one promote them again.
-        let barriers: Vec<_> = runs
-            .iter()
-            .map(|(copy, _)| crate::host::transition(&copy.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON))
+        // which the lists after this one promote them again (once per
+        // buffer: copies of views share theirs).
+        let mut twins: Vec<&ID3D12Resource> = runs.iter().map(|(copy, _)| &copy.buffer).collect();
+        twins.sort_by_key(|b| b.as_raw() as usize);
+        twins.dedup_by_key(|b| b.as_raw() as usize);
+        let barriers: Vec<_> = twins
+            .into_iter()
+            .map(|b| crate::host::transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         // SAFETY: an open list; live buffers.
         unsafe { list.ResourceBarrier(&barriers) };
@@ -303,10 +339,11 @@ pub(crate) fn twin_downloads(ranges: &[(Arc<Shadow>, usize, usize)]) -> Option<I
         for (copy, runs) in &by_copy {
             let Some(t) = &copy.twin else { continue };
             for &(a, b) in runs {
-                // SAFETY: an open list; both buffers hold the copy at offset
-                // 0; the submission that wrote the twin has run (the twin
-                // and the system memory buffer are promoted from common).
-                unsafe { list.CopyBufferRegion(&t.staging, a as u64, &copy.buffer, a as u64, (b - a) as u64) };
+                let at = copy.base + a as u64;
+                // SAFETY: an open list; the copy is at `base` in both
+                // buffers; the submission that wrote the twin has run (the
+                // twin and the system memory buffer are promoted from common).
+                unsafe { list.CopyBufferRegion(&t.staging, at, &copy.buffer, at, (b - a) as u64) };
             }
         }
     })
@@ -1426,7 +1463,7 @@ pub(crate) fn log_views(frames: f64) {
     let (chunks, held) = {
         let a = arena();
         // SAFETY: live buffers.
-        let size = |c: &(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)| unsafe { c.0.GetDesc() }.Width;
+        let size = |c: &Chunk| unsafe { c.0.GetDesc() }.Width;
         let held: u64 = a.chunks.iter().map(|c| size(c) - c.3.values().sum::<u64>()).sum();
         (a.chunks.len(), held)
     };
@@ -1462,8 +1499,18 @@ fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
         *prune_at = (2 * map.len()).max(1024);
     }
     // A run of a shared buffer, its start a whole number of elements in.
-    let (buffer, data, gpu, slice) = arena().take(len, element)?;
-    let shadow = Shadow::new_at(buffer, data, gpu, address, len, Some(slice));
+    let (buffer, data, gpu, slice, twin) = arena().take(len, element)?;
+    let shadow = match twin {
+        // A run of the shared buffer's twin, counted with it.
+        Some((video, video_gpu, mapped)) => {
+            let stale = Mutex::new(vec![(0, len as usize)]);
+            let twin = Twin { staging: buffer, bytes: 0, mapped, stale };
+            let shadow = Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin));
+            TWINNED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            shadow
+        }
+        None => Shadow::new_at(buffer, data, gpu, address, len, Some(slice)),
+    };
     map.insert((address, len, element), Arc::downgrade(&shadow));
     #[cfg(feature = "diagnostics")]
     {
@@ -1491,10 +1538,17 @@ struct Slice {
 /// of memory each (~5,000 live).
 #[derive(Default)]
 struct Arena {
-    /// Each buffer, its mapping and host address, and its free runs
-    /// (offset → bytes).
-    chunks: Vec<(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)>,
+    /// Each buffer, its mapping and host address, its free runs (offset →
+    /// bytes), and its twin ([`Twin`]) if it has one.
+    chunks: Vec<Chunk>,
 }
+
+/// An [`Arena`] buffer: see [`Arena::chunks`].
+type Chunk = (ID3D12Resource, usize, u64, BTreeMap<u64, u64>, Option<ChunkTwin>);
+
+/// A twin in video memory: the buffer, its host address and its mapping
+/// (in a GPU upload heap), at the start of the buffer or of a run of it.
+type ChunkTwin = (ID3D12Resource, u64, Option<usize>);
 
 /// Bytes of each arena buffer (a larger copy gets one of its size).
 const CHUNK: u64 = 16 << 20;
@@ -1507,8 +1561,9 @@ fn arena() -> std::sync::MutexGuard<'static, Arena> {
 
 impl Arena {
     /// A run of `len` bytes starting at a multiple of `element` (and of 256)
-    /// in a shared buffer: the buffer, the run's mapping and host address.
-    fn take(&mut self, len: u64, element: u64) -> Option<(ID3D12Resource, *mut u8, u64, Slice)> {
+    /// in a shared buffer: the buffer, the run's mapping and host address,
+    /// and the run of the buffer's twin.
+    fn take(&mut self, len: u64, element: u64) -> Option<(ID3D12Resource, *mut u8, u64, Slice, Option<ChunkTwin>)> {
         let gcd = |mut a: u64, mut b: u64| {
             while b != 0 {
                 (a, b) = (b, a % b);
@@ -1533,12 +1588,16 @@ impl Arena {
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 let free = BTreeMap::from([(0, size)]);
-                self.chunks.push((buffer, data as usize, gpu, free));
+                let twin = video_twin(size).map(|(video, mapped)| {
+                    // SAFETY: a live buffer.
+                    (video.clone(), unsafe { video.GetGPUVirtualAddress() }, mapped)
+                });
+                self.chunks.push((buffer, data as usize, gpu, free, twin));
                 let c = self.chunks.len() - 1;
                 (c, fits(&self.chunks[c].3)?)
             }
         };
-        let (buffer, data, gpu, free) = &mut self.chunks[chunk];
+        let (buffer, data, gpu, free, twin) = &mut self.chunks[chunk];
         free.remove(&at);
         if start > at {
             free.insert(at, start - at);
@@ -1547,12 +1606,13 @@ impl Arena {
             free.insert(start + len, at + n - start - len);
         }
         let slice = Slice { chunk, offset: start, len };
-        Some((buffer.clone(), (*data + start as usize) as *mut u8, *gpu + start, slice))
+        let twin = twin.as_ref().map(|(video, at, mapped)| (video.clone(), at + start, mapped.map(|m| m + start as usize)));
+        Some((buffer.clone(), (*data + start as usize) as *mut u8, *gpu + start, slice, twin))
     }
 
     /// A run goes back, joined to its free neighbours.
     fn give_back(&mut self, slice: Slice) {
-        let Some((_, _, _, free)) = self.chunks.get_mut(slice.chunk) else { return };
+        let Some((_, _, _, free, _)) = self.chunks.get_mut(slice.chunk) else { return };
         let (mut at, mut n) = (slice.offset, slice.len);
         if let Some((&before, &m)) = free.range(..at).next_back()
             && before + m == at
@@ -1761,6 +1821,60 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    /// A copy of a single view is a run of a shared buffer with a twin: its
+    /// views name the twin's run, and its bytes go up and come back as a
+    /// copy's of its own.
+    #[test]
+    fn views_get_runs_of_a_twin() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        // Larger than a shared buffer: a buffer (and twin) of its own.
+        let pages = (CHUNK as usize).div_ceil(PAGE) + 1;
+        let p = crate::watch::tests::pool(pages);
+        let len = CHUNK + 8;
+        FORCE_TWINS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let copy = exact(p as u64 + 4, len, 4);
+        FORCE_TWINS.store(false, std::sync::atomic::Ordering::Relaxed);
+        let copy = copy.expect("a copy");
+        let twin = copy.twin.as_ref().expect("a twin");
+        assert_eq!(twin.bytes, 0, "counted with its shared buffer");
+        assert_ne!(copy.buffer, twin.staging, "views name the twin");
+        // SAFETY: bytes of our pool.
+        unsafe { ((p + 4 + 1000) as *mut u32).write_volatile(0x0bad_cafe) };
+        copy.update(p + 4, len as usize);
+        host.run_alone(|| uploads_of(vec![copy.clone()]));
+        // SAFETY: inside the mapping.
+        unsafe { copy.data.add(1000).cast::<u32>().write(0) };
+        assert_eq!(copy.read_host(p as u64 + 4 + 1000, 1), [0x0bad_cafe], "the twin's bytes");
+    }
+
+    /// Where the host has GPU upload heaps (Windows 11, Resizable BAR), a
+    /// twin is mapped: the CPU's bytes reach it with no list, and come back
+    /// by a GPU copy.
+    #[test]
+    fn mapped_twins_take_the_cpus_bytes_without_a_list() {
+        let Some(host) = host().filter(|h| h.gpu_upload_heap()) else {
+            return; // no GPU upload heaps here
+        };
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        FORCE_TWINS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let copy = find(p as u64, PAGE as u64);
+        FORCE_TWINS.store(false, std::sync::atomic::Ordering::Relaxed);
+        let copy = copy.expect("a copy");
+        assert!(copy.twin.as_ref().expect("a twin").mapped.is_some(), "mapped");
+        // SAFETY: bytes of our pool.
+        unsafe { ((p + 64) as *mut u32).write_volatile(0x5151_5151) };
+        copy.update(p, PAGE);
+        assert!(!host.run_alone(|| uploads_of(vec![copy.clone()])), "no list: the CPU wrote the twin");
+        // SAFETY: inside the mapping.
+        unsafe { copy.data.add(64).cast::<u32>().write(0) };
+        assert!(host.run_alone(|| twin_downloads(&[(copy.clone(), p, PAGE)])));
+        assert_eq!(copy.read_host(p as u64 + 64, 1), [0x5151_5151]);
+        unregister(p, p as u64);
+    }
+
     /// Runs of the shared buffers start a whole number of elements (and of
     /// 256 bytes) in, do not overlap, and join again when given back.
     #[test]
@@ -1769,9 +1883,9 @@ pub(crate) mod tests {
             return; // no host GPU here
         }
         let mut arena = Arena::default();
-        let (_, _, _, a) = arena.take(100, 456).unwrap();
-        let (_, _, _, b) = arena.take(5000, 16).unwrap();
-        let (_, _, _, c) = arena.take(4, 4).unwrap();
+        let (_, _, _, a, _) = arena.take(100, 456).unwrap();
+        let (_, _, _, b, _) = arena.take(5000, 16).unwrap();
+        let (_, _, _, c, _) = arena.take(4, 4).unwrap();
         assert!(a.offset % 456 == 0 && a.offset % 256 == 0 && b.offset % 256 == 0);
         let mut runs = [a, b, c].map(|s| (s.offset, s.offset + s.len));
         runs.sort_unstable();
@@ -1782,7 +1896,7 @@ pub(crate) mod tests {
         assert_eq!(arena.chunks.len(), 1);
         assert_eq!(arena.chunks[0].3.len(), 1, "one free run again");
         // Larger than a buffer: one of its own.
-        let (_, _, _, d) = arena.take(CHUNK + 1, 4).unwrap();
+        let (_, _, _, d, _) = arena.take(CHUNK + 1, 4).unwrap();
         assert_eq!((arena.chunks.len(), d.chunk), (2, 1));
     }
 

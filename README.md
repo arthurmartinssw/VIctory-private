@@ -148,9 +148,12 @@ title memory twins in video memory, up to that many MiB. Shaders then read
 the twins at the card's speed instead of system memory across the bus,
 and each submission moves only what the CPU or the shaders changed
 (`cargo run --release -p victory-gpu --example bus_bench` shows both
-speeds on your machine). Copies past the budget, and the small copies of
-single views, are read across the bus as before. Off when unset; leave
-room for the title's own textures (on an 8 GB card, 1024-2048).
+speeds on your machine). Copies of single views share twins of the
+buffers they share. Where the host has GPU upload heaps (Resizable BAR on
+Windows 11, `bus_bench` says so), twins are made there and the CPU writes
+them directly instead of a copy list per submission. Copies past the
+budget are read across the bus as before. Off when unset; leave room for
+the title's own textures (on an 8 GB card, 1024-2048).
 
 Set `VICTORY_WINDOW_MAX=1920x1080` before launching to limit the title's
 top-level window to that bounding box. Smaller windows keep their size,

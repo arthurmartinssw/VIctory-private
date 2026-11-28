@@ -3715,12 +3715,36 @@ impl Host {
         }
     }
 
+    /// Whether the host has GPU upload heaps: video memory the CPU maps
+    /// (Resizable BAR; Windows 11 and a driver that offers them). Logged once.
+    pub(crate) fn gpu_upload_heap(&self) -> bool {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: the query writes its own structure of the given size.
+            let has = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            }
+            .is_ok()
+                && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(has, "GPU upload heaps (video memory the CPU maps)");
+            has
+        })
+    }
+
     /// A buffer in video memory shaders read and write, like
-    /// [`Host::shared_buffer`]'s but not mapped: a twin of a host copy of
-    /// title memory (`crate::shadow`). Starts in the common state.
-    pub(crate) fn video_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+    /// [`Host::shared_buffer`]'s: a twin of a host copy of title memory
+    /// (`crate::shadow`). In a GPU upload heap where the host has one, with
+    /// its mapping (the CPU only writes it: reads are slow); else not
+    /// mapped. Starts in the common state.
+    pub(crate) fn video_buffer(&self, size: u64) -> Option<(ID3D12Resource, Option<*mut u8>)> {
+        let mapped = self.gpu_upload_heap();
         let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
+            Type: if mapped { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT },
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
@@ -3738,21 +3762,21 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation of a buffer, mapped whole where it is in a
+        // GPU upload heap.
         let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
+            self.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .and_then(|()| match (&buffer, mapped) {
+                    (Some(b), true) => b.Map(0, None, Some(&mut data)),
+                    _ => Ok(()),
+                })
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => Some((buffer?, mapped.then_some(data.cast()))),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no video memory buffer");
+                tracing::warn!(error = %e, size, mapped, "no video memory buffer");
                 None
             }
         }
