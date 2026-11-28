@@ -93,6 +93,8 @@ pub(crate) struct Shadow {
     /// Its twin in video memory, where shaders read and write it
     /// ([`Twin`]): `buffer` and `gpu` are then the twin's.
     twin: Option<Twin>,
+    /// Itself, for [`STALE`].
+    this: std::sync::Weak<Shadow>,
 }
 
 /// A copy's twin in video memory (`VICTORY_VRAM_COPIES`). Shaders read the
@@ -127,7 +129,7 @@ struct Twin {
 /// none, shaders read every copy across the bus).
 fn twin_budget() -> u64 {
     #[cfg(test)]
-    if FORCE_TWINS.load(std::sync::atomic::Ordering::Relaxed) {
+    if FORCE_TWINS.get() {
         return u64::MAX;
     }
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -143,20 +145,27 @@ fn twin_budget() -> u64 {
     })
 }
 
-/// Twins made from now on in tests, whatever the environment says.
 #[cfg(test)]
-static FORCE_TWINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Twins for the copies this test thread makes, whatever the
+    /// environment says.
+    static FORCE_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Whether any copy has a twin ([`Twin`]).
+/// Whether any copy ever got a twin ([`Twin`]).
 pub(crate) fn any_twins() -> bool {
-    !TWINNED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    ANY_TWINS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Bytes the live twins take.
 static TWIN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The copies with twins.
-static TWINNED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies with twins that the CPU wrote since the last submission (a
+/// submission visits these, not the thousands that have twins).
+static STALE: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Whether a copy ever got a twin.
+static ANY_TWINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A video memory buffer of `bytes` for twins, within the budget, and its
 /// mapping where it is in a GPU upload heap.
@@ -249,11 +258,10 @@ fn twin_list(record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12Co
 /// A copy and runs `[from, to)` of offsets in it.
 type CopyRuns = (Arc<Shadow>, Vec<(usize, usize)>);
 
-/// The live copies with twins.
-fn twinned() -> Vec<Arc<Shadow>> {
-    let mut all = TWINNED.lock().unwrap_or_else(|e| e.into_inner());
-    all.retain(|w| w.strong_count() > 0);
-    all.iter().filter_map(std::sync::Weak::upgrade).collect()
+/// The live copies with twins that the CPU wrote since the last call.
+fn written_copies() -> Vec<Arc<Shadow>> {
+    let written = std::mem::take(&mut *STALE.lock().unwrap_or_else(|e| e.into_inner()));
+    written.iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
 /// At submission, once the CPU has brought the copies up to date: what it
@@ -264,7 +272,7 @@ pub(crate) fn twin_uploads() -> Option<ID3D12CommandList> {
     if !any_twins() {
         return None;
     }
-    uploads_of(twinned())
+    uploads_of(written_copies())
 }
 
 /// [`twin_uploads`] of `copies`.
@@ -292,7 +300,7 @@ fn uploads_of(copies: Vec<Arc<Shadow>>) -> Option<ID3D12CommandList> {
     if runs.is_empty() {
         return None;
     }
-    twin_list(|list| {
+    let list = twin_list(|list| {
         use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
         use windows::core::Interface;
         for (copy, runs) in &runs {
@@ -315,7 +323,14 @@ fn uploads_of(copies: Vec<Arc<Shadow>>) -> Option<ID3D12CommandList> {
             .collect();
         // SAFETY: an open list; live buffers.
         unsafe { list.ResourceBarrier(&barriers) };
-    })
+    });
+    if list.is_none() {
+        // The next submission tries again.
+        for (copy, runs) in &runs {
+            runs.iter().for_each(|&(a, b)| copy.stale(a, b));
+        }
+    }
+    list
 }
 
 /// After a submission has run: a list copying what its shaders wrote
@@ -323,15 +338,12 @@ fn uploads_of(copies: Vec<Arc<Shadow>>) -> Option<ID3D12CommandList> {
 /// copies, for the host to run before anything reads them. None when no
 /// range is a twin's.
 pub(crate) fn twin_downloads(ranges: &[(Arc<Shadow>, usize, usize)]) -> Option<ID3D12CommandList> {
-    let mut by_copy: Vec<CopyRuns> = Vec::new();
+    let mut by_copy: std::collections::HashMap<usize, CopyRuns> = std::collections::HashMap::new();
     for (copy, address, len) in ranges.iter().filter(|(c, _, _)| c.twin.is_some()) {
-        let run = copy.inside(*address, *len);
-        match by_copy.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
-            Some((_, runs)) => runs.push(run),
-            None => by_copy.push((copy.clone(), vec![run])),
-        }
+        let entry = by_copy.entry(Arc::as_ptr(copy) as usize).or_insert_with(|| (copy.clone(), Vec::new()));
+        entry.1.push(copy.inside(*address, *len));
     }
-    let by_copy: Vec<_> = by_copy.into_iter().map(|(c, r)| (c, joined(r))).filter(|(_, r)| !r.is_empty()).collect();
+    let by_copy: Vec<_> = by_copy.into_values().map(|(c, r)| (c, joined(r))).filter(|(_, r)| !r.is_empty()).collect();
     if by_copy.is_empty() {
         return None;
     }
@@ -439,7 +451,12 @@ impl Shadow {
         if let Some(t) = &self.twin
             && from < to
         {
-            t.stale.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
+            let mut stale = t.stale.lock().unwrap_or_else(|e| e.into_inner());
+            stale.push((from, to));
+            // Named once until a submission takes its runs.
+            if stale.len() == 1 {
+                STALE.lock().unwrap_or_else(|e| e.into_inner()).push(self.this.clone());
+            }
         }
     }
 
@@ -526,9 +543,7 @@ impl Shadow {
         };
         // SAFETY: a live buffer.
         let video_gpu = unsafe { video.GetGPUVirtualAddress() };
-        let shadow = Shadow::make(video, data, video_gpu, start, len, None, Some(twin));
-        TWINNED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-        shadow
+        Shadow::make(video, data, video_gpu, start, len, None, Some(twin))
     }
 
     /// [`Shadow::new`] of a copy in a run of a shared buffer (`data` and
@@ -549,7 +564,9 @@ impl Shadow {
     ) -> Arc<Shadow> {
         let tracked = crate::watch::track_copy(start as usize, len as usize, true);
         let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
-        let shadow = Arc::new(Shadow {
+        let twinned = twin.is_some();
+        let shadow = Arc::new_cyclic(|this| Shadow {
+            this: this.clone(),
             buffer,
             data,
             gpu,
@@ -565,6 +582,11 @@ impl Shadow {
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
+        }
+        if twinned {
+            ANY_TWINS.store(true, std::sync::atomic::Ordering::Release);
+            // All of it, which its twin was made to take.
+            STALE.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         shadow
     }
@@ -1505,9 +1527,7 @@ fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
         Some((video, video_gpu, mapped)) => {
             let stale = Mutex::new(vec![(0, len as usize)]);
             let twin = Twin { staging: buffer, bytes: 0, mapped, stale };
-            let shadow = Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin));
-            TWINNED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-            shadow
+            Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin))
         }
         None => Shadow::new_at(buffer, data, gpu, address, len, Some(slice)),
     };
@@ -1791,9 +1811,9 @@ pub(crate) mod tests {
         let p = crate::watch::tests::pool(2);
         let len = 2 * PAGE;
         register(p, p as u64, len as u64);
-        FORCE_TWINS.store(true, std::sync::atomic::Ordering::Relaxed);
+        FORCE_TWINS.set(true);
         let copy = find(p as u64, len as u64);
-        FORCE_TWINS.store(false, std::sync::atomic::Ordering::Relaxed);
+        FORCE_TWINS.set(false);
         let copy = copy.expect("a copy");
         let twin = copy.twin.as_ref().expect("a twin");
         assert_ne!(copy.buffer, twin.staging, "views name the twin");
@@ -1821,6 +1841,44 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    /// A copy the CPU wrote is named once for the next submission, however
+    /// often it was written, and again after its runs were taken.
+    #[test]
+    fn written_copies_are_named_once() {
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        FORCE_TWINS.set(true);
+        let copy = find(p as u64, PAGE as u64);
+        FORCE_TWINS.set(false);
+        let copy = copy.expect("a copy");
+        // Held: submissions of other tests take no runs meanwhile.
+        let mut stale = copy.twin.as_ref().expect("a twin").stale.lock().unwrap();
+        stale.clear();
+        let named = || {
+            let all = STALE.lock().unwrap();
+            all.iter().filter(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&copy))).count()
+        };
+        let before = named();
+        drop(stale);
+        host().unwrap().alone(|| {
+            copy.stale(0, 4);
+            copy.stale(8, 12);
+            assert!(named() <= before + 1, "named once");
+            let (ours, others): (Vec<_>, Vec<_>) = written_copies().into_iter().partition(|c| Arc::ptr_eq(c, &copy));
+            assert!(!ours.is_empty());
+            // Other tests' copies stay named.
+            STALE.lock().unwrap().extend(others.iter().map(Arc::downgrade));
+            assert_eq!(named(), 0);
+            copy.twin.as_ref().unwrap().stale.lock().unwrap().clear();
+            copy.stale(0, 4);
+            assert_eq!(named(), 1, "again");
+        });
+        unregister(p, p as u64);
+    }
+
     /// A copy of a single view is a run of a shared buffer with a twin: its
     /// views name the twin's run, and its bytes go up and come back as a
     /// copy's of its own.
@@ -1833,9 +1891,9 @@ pub(crate) mod tests {
         let pages = (CHUNK as usize).div_ceil(PAGE) + 1;
         let p = crate::watch::tests::pool(pages);
         let len = CHUNK + 8;
-        FORCE_TWINS.store(true, std::sync::atomic::Ordering::Relaxed);
+        FORCE_TWINS.set(true);
         let copy = exact(p as u64 + 4, len, 4);
-        FORCE_TWINS.store(false, std::sync::atomic::Ordering::Relaxed);
+        FORCE_TWINS.set(false);
         let copy = copy.expect("a copy");
         let twin = copy.twin.as_ref().expect("a twin");
         assert_eq!(twin.bytes, 0, "counted with its shared buffer");
@@ -1859,9 +1917,9 @@ pub(crate) mod tests {
         };
         let p = crate::watch::tests::pool(1);
         register(p, p as u64, PAGE as u64);
-        FORCE_TWINS.store(true, std::sync::atomic::Ordering::Relaxed);
+        FORCE_TWINS.set(true);
         let copy = find(p as u64, PAGE as u64);
-        FORCE_TWINS.store(false, std::sync::atomic::Ordering::Relaxed);
+        FORCE_TWINS.set(false);
         let copy = copy.expect("a copy");
         assert!(copy.twin.as_ref().expect("a twin").mapped.is_some(), "mapped");
         // SAFETY: bytes of our pool.

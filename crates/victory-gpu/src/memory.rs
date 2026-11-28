@@ -634,7 +634,8 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let precise: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
     let byte_for_byte = precise.clone();
     let missed_bitmap = Arc::clone(&pooled);
-    if crate::shadow::any_twins() {
+    // Always: copies may get twins after the list was recorded.
+    {
         let written_bitmap = Arc::clone(&pooled);
         list.defer_written(move || {
             let Layout { copies, blocks, owner, .. } = &*layout(key);

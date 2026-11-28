@@ -1036,6 +1036,19 @@ struct Deferred {
     written: Vec<Box<dyn Fn() -> Vec<TwinRange> + Send>>,
 }
 
+/// What shaders write where they declare it without marks. Of ranges they
+/// mark, only the marked pages can differ (a root view's range is its copy
+/// to the end: the world's 174 MB heap, at every submission).
+fn declared_writes(steps: &[Step]) -> Vec<TwinRange> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::GpuWrite(shadow, address, len, false, _) => Some((shadow.clone(), *address, *len)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A range of a host copy of title memory: the copy, title address, bytes.
 pub(crate) type TwinRange = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
 
@@ -1352,14 +1365,7 @@ impl Host {
                 .iter()
                 .flat_map(|list| {
                     let deferred = list.deferred();
-                    let mut ranges: Vec<TwinRange> = deferred
-                        .copies
-                        .iter()
-                        .filter_map(|step| match step {
-                            Step::GpuWrite(shadow, address, len, _, _) => Some((shadow.clone(), *address, *len)),
-                            _ => None,
-                        })
-                        .collect();
+                    let mut ranges = declared_writes(&deferred.copies);
                     ranges.extend(deferred.written.iter().flat_map(|written| written()));
                     ranges
                 })
@@ -3782,6 +3788,13 @@ impl Host {
         }
     }
 
+    /// Runs `work` with no submission running (tests).
+    #[cfg(test)]
+    pub(crate) fn alone(&self, work: impl FnOnce()) {
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        work();
+    }
+
     /// Runs the list `record` makes, alone: under the submission lock, as
     /// the twins' copies run (tests). Whether there was one.
     #[cfg(test)]
@@ -4102,6 +4115,28 @@ mod batch {   // `mod tests` is already taken at the top of this file
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
+    }
+
+    /// Of a range shaders mark, only marked pages come back from a twin: it
+    /// is not brought back whole, as a range declared without marks is.
+    #[test]
+    fn marked_ranges_are_not_brought_back_whole() {
+        use super::{Step, declared_writes};
+        use crate::watch::PAGE;
+        let p = crate::watch::tests::pool(1);
+        crate::shadow::register(p, p as u64, PAGE as u64);
+        let Some(copy) = crate::shadow::find(p as u64, PAGE as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let steps = [
+            Step::GpuWrite(copy.clone(), p, PAGE, true, false),
+            Step::GpuWrite(copy.clone(), p + 64, 16, false, false),
+            Step::Refresh(copy, p, PAGE),
+        ];
+        let ranges: Vec<_> = declared_writes(&steps).into_iter().map(|(_, at, n)| (at, n)).collect();
+        assert_eq!(ranges, [(p + 64, 16)]);
+        crate::shadow::unregister(p, p as u64);
     }
 }
 
