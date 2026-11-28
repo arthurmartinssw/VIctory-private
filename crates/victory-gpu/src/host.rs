@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
@@ -2813,6 +2813,42 @@ impl Host {
     }
 }
 
+/// The smallest size system memory for the GPU had no room for and when:
+/// for [`Refused::RETRY`], requests as large fail without asking again (a
+/// world frame past the limit made over a thousand, 0.7-0.8 ms apart).
+struct Refused(Option<(u64, Instant)>);
+
+impl Refused {
+    const RETRY: Duration = Duration::from_millis(250);
+
+    fn covers(&self, size: u64, now: Instant) -> bool {
+        self.0.is_some_and(|(least, at)| size >= least && now.saturating_duration_since(at) < Self::RETRY)
+    }
+
+    fn add(&mut self, size: u64, now: Instant) {
+        // Requests race: one under way when another failed may be larger.
+        let least = if self.covers(size, now) { self.0.map_or(size, |(least, _)| least) } else { size };
+        self.0 = Some((least, now));
+    }
+}
+
+#[test]
+fn refused_sizes_are_asked_for_again_after_a_while() {
+    let (start, ms) = (Instant::now(), Duration::from_millis);
+    let mut r = Refused(None);
+    assert!(!r.covers(u64::MAX, start));
+    r.add(4096, start);
+    assert!(r.covers(4096, start) && r.covers(8192, start + ms(249)));
+    assert!(!r.covers(4095, start), "a smaller one may fit");
+    r.add(8192, start + ms(100));
+    assert!(r.covers(4096, start + ms(200)), "the smallest stays");
+    r.add(256, start + ms(200));
+    assert!(r.covers(256, start + ms(449)));
+    assert!(!r.covers(u64::MAX, start + ms(450)), "asked for again");
+    r.add(4096, start + ms(450));
+    assert!(!r.covers(256, start + ms(450)), "an old refusal is forgotten");
+}
+
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
 fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -3668,6 +3704,11 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        static REFUSED: Mutex<Refused> = Mutex::new(Refused(None));
+        let refused = || REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        if refused().covers(size, Instant::now()) {
+            return None;
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -3716,6 +3757,9 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
+                if e.code() == E_OUTOFMEMORY {
+                    refused().add(size, Instant::now());
+                }
                 None
             }
         }
