@@ -634,6 +634,29 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let precise: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
     let byte_for_byte = precise.clone();
     let missed_bitmap = Arc::clone(&pooled);
+    if crate::shadow::any_twins() {
+        let written_bitmap = Arc::clone(&pooled);
+        list.defer_written(move || {
+            let Layout { copies, blocks, owner, .. } = &*layout(key);
+            // SAFETY: the bitmap is mapped and the list's run is over; read
+            // only (`defer_after` takes the marks).
+            let marks = unsafe { std::slice::from_raw_parts(written_bitmap.data() as *const u32, BITMAP_WORDS) };
+            let mut written = Vec::new();
+            for (w, &mark) in marks.iter().enumerate().filter(|(_, m)| **m != 0) {
+                let mut bits = mark;
+                while bits != 0 {
+                    let entry = w * 32 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let (block, page) = (entry / BLOCK, entry % BLOCK);
+                    let Some(&l1) = blocks.get(block).filter(|_| block != 0) else { continue };
+                    if let Some(&k) = owner.get(entry).filter(|&&k| k != NO_OWNER) {
+                        written.push((copies[k as usize].clone(), l1 << 28 | page << 16, 1 << 16));
+                    }
+                }
+            }
+            written
+        });
+    }
     list.defer_missed(move || {
         let l = layout(key);
         // SAFETY: the bitmap is mapped and the list's run is over.

@@ -1030,7 +1030,14 @@ struct Deferred {
     /// shaders read title memory with no copy (`crate::memory`); then what
     /// they wrote through views does not go back either.
     missed: Vec<Box<dyn Fn() -> bool + Send>>,
+    /// Asked once the list has run, before anything reads the copies: what
+    /// its shaders wrote in copies with twins (`crate::memory`'s marks;
+    /// copy, title address, bytes), brought back from video memory first.
+    written: Vec<Box<dyn Fn() -> Vec<TwinRange> + Send>>,
 }
+
+/// A range of a host copy of title memory: the copy, title address, bytes.
+pub(crate) type TwinRange = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
 
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
@@ -1249,6 +1256,12 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
+        // What the CPU wrote into copies with twins reaches video memory
+        // before any list of the submission runs.
+        if let Some(up) = crate::shadow::twin_uploads() {
+            lists.insert(0, Some(up));
+            firsts.iter_mut().skip(1).for_each(|f| *f += 1);
+        }
         let prepared = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
@@ -1330,6 +1343,31 @@ impl Host {
                 last_notes(runs),
                 removed_during(runs, removed_in)
             ));
+        }
+        // What shaders wrote in copies with twins comes back from video
+        // memory before anything below reads the copies: the ranges they
+        // declare and the pages they mark (both kinds of bitmaps).
+        if crate::shadow::any_twins() {
+            let mut ranges: Vec<TwinRange> = runs
+                .iter()
+                .flat_map(|list| {
+                    let deferred = list.deferred();
+                    let mut ranges: Vec<TwinRange> = deferred
+                        .copies
+                        .iter()
+                        .filter_map(|step| match step {
+                            Step::GpuWrite(shadow, address, len, _, _) => Some((shadow.clone(), *address, *len)),
+                            _ => None,
+                        })
+                        .collect();
+                    ranges.extend(deferred.written.iter().flat_map(|written| written()));
+                    ranges
+                })
+                .collect();
+            ranges.extend(crate::shadow::marked_twin_pages());
+            if let Some(down) = crate::shadow::twin_downloads(&ranges) {
+                self.run_now(&mut submitted, &down);
+            }
         }
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
@@ -2121,6 +2159,12 @@ impl HostList {
     /// whether its shaders read title memory with no copy.
     pub(crate) fn defer_missed(&self, check: impl Fn() -> bool + Send + 'static) {
         self.deferred().missed.push(Box::new(check));
+    }
+
+    /// After the list has run, before anything reads the copies: `written`
+    /// names what its shaders wrote in copies with twins.
+    pub(crate) fn defer_written(&self, written: impl Fn() -> Vec<TwinRange> + Send + 'static) {
+        self.deferred().written.push(Box::new(written));
     }
 
     /// Runs `work` once the list has run (each submission), before its
@@ -3667,6 +3711,79 @@ impl Host {
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
+            }
+        }
+    }
+
+    /// A buffer in video memory shaders read and write, like
+    /// [`Host::shared_buffer`]'s but not mapped: a twin of a host copy of
+    /// title memory (`crate::shadow`). Starts in the common state.
+    pub(crate) fn video_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no video memory buffer");
+                None
+            }
+        }
+    }
+
+    /// Runs the list `record` makes, alone: under the submission lock, as
+    /// the twins' copies run (tests). Whether there was one.
+    #[cfg(test)]
+    pub(crate) fn run_alone(&self, record: impl FnOnce() -> Option<ID3D12CommandList>) -> bool {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = record() else { return false };
+        self.run_now(&mut submitted, &list);
+        true
+    }
+
+    /// Runs `list` on the queue and waits for it (between submissions,
+    /// under the submission lock: `submitted` is its fence value).
+    fn run_now(&self, submitted: &mut u64, list: &ID3D12CommandList) {
+        *submitted += 1;
+        // SAFETY: a closed list; the fence and event are ours.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list.clone())]);
+            let waited = self
+                .queue
+                .Signal(&self.fence, *submitted)
+                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            match waited {
+                Ok(()) => {
+                    WaitForSingleObject(self.event, INFINITE);
+                }
+                Err(e) => tracing::warn!(error = %e, "host list not waited for"),
             }
         }
     }
