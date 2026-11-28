@@ -65,6 +65,24 @@ repository then fetches the pinned toolchain. Building needs the MSVC C++
 build tools: Visual Studio or its Build Tools with the "Desktop development
 with C++" workload.
 
+Windows 10: its own D3D12 runtime has no shader model 6.6, so the host
+refuses every translated pipeline (and the GPU tests fail with
+`neither hardware nor WARP SM 6.6 device available`). Use the D3D12 Agility
+SDK: extract the NuGet package `Microsoft.Direct3D.D3D12` version 1.620.x
+(a `.nupkg` is a zip) outside the repository and point `VICTORY_D3D12_SDK`
+at its `build\native\bin\x64` folder before building. The build copies
+`D3D12Core.dll` into `D3D12\` beside the binaries, and every binary asks
+for that runtime (`victory_shader::D3D12SDKVersion`; change it with the
+package's minor version). Windows 10's software adapter (WARP) stops at
+shader model 6.2, so `pops_wait_loop_exits_immediately_for_inactive_lanes`
+fails there and `VICTORY_D3D12_WARP` does not work; the NuGet
+`Microsoft.Direct3D.WARP` behaves unlike the WARP the tests expect (it
+fuses multiply-adds), so it is not a fix. Windows 11 needs none of this.
+
+```powershell
+setx VICTORY_D3D12_SDK 'D:\sdk\d3d12\build\native\bin\x64'   # then open a new shell
+```
+
 Keep the build paths short. From a checkout about 170 characters deep, the
 `blake3` dependency's build script fails in `ml64.exe` with
 `A1009: line too long`, even with long paths enabled in Windows, because

@@ -29,6 +29,22 @@ pub use native::{
 /// translation.
 pub const SOURCE_HASH: &str = env!("VICTORY_SHADER_SOURCE_HASH");
 
+/// D3D12 Agility SDK: the runtime version every binary linking this crate
+/// asks for, loaded from `D3D12\D3D12Core.dll` beside the executable when the
+/// OS's own is older (Windows 10's has no shader model 6.6). Without that
+/// file the OS's runtime is used. Exported by the build scripts; must match
+/// the SDK copied there (`VICTORY_D3D12_SDK`, README).
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: u32 = 620;
+
+/// Where [`D3D12SDKVersion`]'s runtime is, relative to the executable.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: &[u8; 9] = b".\\D3D12\\\0";
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
