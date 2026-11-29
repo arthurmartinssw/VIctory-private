@@ -121,17 +121,22 @@ const SHADER_VISIBLE: u32 = 1;
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap.
+///
+/// Written to register, drop and evict only: title threads writing views, heap
+/// syncs and the rest only keep the heaps from being dropped, and their slots
+/// have the host heap's own locks (title threads waited ~200 ms a world frame,
+/// in all, on syncs holding the list alone).
 #[cfg(windows)]
-static SHADER_HEAPS: std::sync::Mutex<Vec<(u64, u64, usize)>> = std::sync::Mutex::new(Vec::new());
+static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
+/// is in a shader-visible heap. Keeps `SHADER_HEAPS` read for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
     #[cfg(feature = "diagnostics")]
     let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     drop(waited);
     let Some(&(_, _, at)) = heaps
@@ -158,6 +163,10 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Heap pages a sync has for it to use threads.
+#[cfg(windows)]
+const SYNC_THREADS_FROM: usize = 8;
+
 /// Mirrors what the title wrote into its shader-visible heaps without a
 /// call: Grand Theft Auto VI copies descriptors (our records) into its heap
 /// as bytes, so only a change of its memory shows them. Each slot of a page
@@ -168,7 +177,7 @@ fn mirror(handle: u64) {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     // Held throughout: a heap is not dropped while its slots are made.
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -178,23 +187,37 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
-        for (from, to) in written.take(start as usize, usize::MAX) {
-            // By page: one with nothing mapped (the title unmaps heap pages
-            // too) holds no records.
-            let page_size = crate::watch::PAGE;
-            for page in (from & !(page_size - 1)..to).step_by(page_size) {
-                let (page, end) = (page.max(from), (page + page_size).min(to));
-                if !crate::host::read_into(page as *const u8, &mut [0u8; 4]) {
-                    continue;
-                }
-                let (first, last) = ((page as u64 - start) / step, (end as u64 - start).div_ceil(step));
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(
-                    crate::copystat::C::SyncSlots,
-                    last.min(u64::from(heap.desc.count)).saturating_sub(first),
-                );
-                host.sync_slots(first as u32, last.min(u64::from(heap.desc.count)) as u32, start, step);
+        // By page: one with nothing mapped (the title unmaps heap pages
+        // too) holds no records.
+        let page_size = crate::watch::PAGE;
+        let pages: Vec<(usize, usize)> = written
+            .take(start as usize, usize::MAX)
+            .into_iter()
+            .flat_map(|(from, to)| {
+                (from & !(page_size - 1)..to)
+                    .step_by(page_size)
+                    .map(move |page| (page.max(from), (page + page_size).min(to)))
+            })
+            .collect();
+        let count = u64::from(heap.desc.count);
+        let sync = |i: usize| {
+            let (page, end) = pages[i];
+            if !crate::host::read_into(page as *const u8, &mut [0u8; 4]) {
+                return;
             }
+            let (first, last) = ((page as u64 - start) / step, (end as u64 - start).div_ceil(step));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                crate::copystat::C::SyncSlots,
+                last.min(count).saturating_sub(first),
+            );
+            host.sync_slots(first as u32, last.min(count) as u32, start, step);
+        };
+        // A page takes ~0.25 ms: few are not worth the threads.
+        if pages.len() < SYNC_THREADS_FROM {
+            (0..pages.len()).for_each(sync);
+        } else {
+            crate::texture::in_parallel(pages.len(), sync);
         }
     }
 }
@@ -211,7 +234,7 @@ pub(crate) fn make_read(slots: &[u32]) {
     // runs evict2, noevict1). They are never released, so they outlive it;
     // the lock is held only to look the slots up and to make the views.
     let placed: Vec<View> = {
-        let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         heaps
             .iter()
             // SAFETY: registered heaps are live (removed when dropped).
@@ -228,7 +251,7 @@ pub(crate) fn make_read(slots: &[u32]) {
     crate::texture::in_parallel(placed.len(), |i| {
         let _ = host::placed_texture(&placed[i]);
     });
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -249,7 +272,7 @@ pub(crate) fn make_read(slots: &[u32]) {
 /// shader-visible view heaps view.
 #[cfg(windows)]
 pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut textures = std::collections::HashSet::new();
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -266,7 +289,7 @@ pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
 /// (`crate::resource::evict` gives those textures up).
 #[cfg(windows)]
 pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -280,7 +303,7 @@ pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -293,7 +316,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 /// heap cannot be released; None if it is gone or has no host heap.
 #[cfg(windows)]
 pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if !heaps.iter().any(|&(_, _, h)| h == heap) {
         return None;
     }
@@ -307,7 +330,7 @@ pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) ->
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
         // Nothing can find the heap by now. The table's lock is taken
         // inside the heaps' lock (`memory::bind`), never the other way
@@ -788,7 +811,7 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
     }
     #[cfg(not(windows))]
@@ -1013,6 +1036,57 @@ pub(crate) mod tests {
             assert!(!host.made(5));
             sync_heaps();
             assert!(host.made(5), "made at the sync");
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        crate::watch::tests::free(memory);
+    }
+
+    /// A sync of many written pages (on threads) makes the records of each,
+    /// while title threads write views into the same heap.
+    #[cfg(windows)]
+    #[test]
+    fn many_pages_are_synced_while_views_are_written() {
+        let pages = SYNC_THREADS_FROM + 2;
+        let a_page = (crate::watch::PAGE / 32) as u32;
+        let memory = crate::watch::tests::pool(pages);
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: pages as u32 * a_page,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        let placement = Placement {
+            address: memory as u64,
+            size: (pages * crate::watch::PAGE) as u64,
+        };
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut elsewhere = [0u64; 4];
+            let at = elsewhere.as_mut_ptr() as u64;
+            create_srv(std::ptr::null(), std::ptr::null(), std::ptr::null(), at);
+            let slots = (0..pages as u32).map(|p| p * a_page + 5);
+            for i in slots.clone() {
+                let slot = memory as u64 + u64::from(i) * 32;
+                // SAFETY: 32 bytes of each, ours; the heap's pages are
+                // guarded (our handler opens them).
+                unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot as *mut u8, 32) };
+                assert!(!host.made(i));
+            }
+            std::thread::scope(|scope| {
+                for t in 0..2u64 {
+                    scope.spawn(move || {
+                        for i in 0..200 {
+                            let slot = memory as u64 + (100 + 200 * t + i) * 32;
+                            create_srv(std::ptr::null(), std::ptr::null(), std::ptr::null(), slot);
+                        }
+                    });
+                }
+                sync_heaps();
+            });
+            for i in slots.chain(100..500) {
+                assert!(host.made(i), "slot {i}");
+            }
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         crate::watch::tests::free(memory);

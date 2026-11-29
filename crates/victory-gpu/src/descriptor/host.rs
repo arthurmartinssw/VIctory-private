@@ -734,11 +734,13 @@ impl HostHeap {
             }
             return None;
         }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        // Read under the lock: a record read before another thread's newer
+        // one was made must not be made over it.
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
