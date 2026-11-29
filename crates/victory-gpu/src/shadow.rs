@@ -940,15 +940,13 @@ impl Shadow {
                     merged
                 }
             };
-            if let Some(bytes) = written {
-                let _writing = crate::watch::writing(from, n);
-                crate::host::write_mapped(from as *mut u8, bytes, n);
-            }
-            Some(written.is_some())
+            let guarded = written.is_none_or(|bytes| crate::watch::write_for_gpu(from, bytes, n, t));
+            Some((written.is_some(), guarded))
         });
-        let Some(written) = written else { return 0 };
-        // Equal to title memory now: taken, unless it holds the page in part.
-        if from == page && to == page + PAGE {
+        let Some((written, guarded)) = written else { return 0 };
+        // Equal to title memory now: taken, unless it holds the page in part
+        // (or has been all along).
+        if from == page && to == page + PAGE && !(guarded && saved.is_none()) {
             t.taken(&[page / PAGE]);
         }
         if written { n } else { 0 }

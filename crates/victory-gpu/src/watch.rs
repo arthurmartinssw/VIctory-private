@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page. Finer units
 /// made the checks of the world's big buffers cost more than the copies
@@ -818,10 +818,70 @@ pub fn writing(at: usize, len: usize) -> Writing {
     Writing { first, last }
 }
 
+/// Where a view of the runtime's own, which is never guarded, shows the pages
+/// (page numbers) of title views.
+static SHOWN: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// The runtime mapped title memory `[at, at + len)`, which a view of its own
+/// shows at `own` too.
+pub fn title_memory_shown(at: usize, len: usize, own: usize) {
+    let mut shown = SHOWN.write().unwrap_or_else(|e| e.into_inner());
+    for k in 0..len / PAGE {
+        shown.insert(at / PAGE + k, own + k * PAGE);
+    }
+}
+
+/// Writes `bytes` at title address `at`, inside one page, for the GPU: the page
+/// counts as changed for every tracker holding it but `own` (whose copy has
+/// the bytes already), here and at its other mappings.
+///
+/// Through the runtime's own view where there is one: opening the page's
+/// guard, and guarding it again for the copy, was most of what bringing a
+/// page back cost. False if it was opened and is not guarded any more.
+pub(crate) fn write_for_gpu(at: usize, bytes: *const u8, len: usize, own: &Tracked) -> bool {
+    let page = at / PAGE;
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner()).get(&page).copied();
+    let Some(shown) = shown else {
+        let _writing = writing(at, len);
+        crate::host::write_mapped(at as *mut u8, bytes, len);
+        return false;
+    };
+    let mark = |save: bool| {
+        let g = guards();
+        let mut pages = vec![page];
+        pages.extend(g.alias_of.get(&page).into_iter().flatten());
+        for page in pages {
+            for c in g.holders.get(&page).into_iter().flatten().filter(|c| !Arc::ptr_eq(c, &own.changed)) {
+                let first_write = {
+                    let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
+                    set_dirty(c.2, true);
+                    set.insert(page)
+                };
+                if first_write && save {
+                    c.save(page);
+                }
+            }
+        }
+    };
+    // Before, for what those trackers keep of the page; and after, for one
+    // that took it meanwhile.
+    mark(true);
+    crate::host::write_mapped((shown + at % PAGE) as *mut u8, bytes, len);
+    mark(false);
+    true
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    {
+        let mut shown = SHOWN.write().unwrap_or_else(|e| e.into_inner());
+        let gone: Vec<usize> = shown.range(first..last).map(|(&p, _)| p).collect();
+        for page in gone {
+            shown.remove(&page);
+        }
+    }
     let mut g = guards();
     // What it showed is gone already: nothing to keep.
     changed(&mut g, first, last, false);
@@ -1324,6 +1384,27 @@ pub(crate) mod tests {
             title_memory_aliased(b + k, &[a + k]);
         }
         (a, b)
+    }
+
+    /// What the GPU wrote goes in through the runtime's own view: the page
+    /// stays guarded and taken for the copy that has it, changed for others.
+    #[test]
+    fn writes_for_the_gpu_leave_the_guard() {
+        let (a, own) = twin_views(1);
+        title_memory_remapped(a, PAGE);
+        title_memory_shown(a, PAGE, own);
+        let (t, other) = (track(a, PAGE, true).expect("tracked"), track(a, PAGE, true).expect("tracked"));
+        assert!(!t.take(a, a + PAGE).is_empty() && !other.take(a, a + PAGE).is_empty());
+        assert!(write_for_gpu(a + 8, [1u8, 2, 3, 4].as_ptr(), 4, &t), "still guarded");
+        // SAFETY: a mapped view.
+        assert_eq!(unsafe { ((a + 8) as *const u32).read_volatile() }, 0x0403_0201);
+        assert!(t.clean() && !other.clean());
+        // SAFETY: as above, guarded: the handler opens it.
+        unsafe { ((a + 12) as *mut u32).write_volatile(5) };
+        assert!(!t.clean(), "the title's own write is seen");
+        // Elsewhere, through the guard.
+        title_memory_remapped(a, PAGE);
+        assert!(!write_for_gpu(a, [1u8].as_ptr(), 1, &t));
     }
 
     /// A write through another mapping of the same pages marks the tracker
