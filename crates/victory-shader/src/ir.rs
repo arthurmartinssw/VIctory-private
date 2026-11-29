@@ -51,6 +51,9 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// EXEC starts with the lanes of the dispatch's threads, not all of them
+    /// (`emit::Options::partial`).
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +294,7 @@ pub fn build_bounded(
         vgprs,
         blocks,
         inputs,
+        partial: false,
     })
 }
 

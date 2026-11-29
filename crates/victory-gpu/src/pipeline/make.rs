@@ -414,6 +414,7 @@ mod tests {
             stage: "compute",
             hash: "0123456789abcdef".into(),
             container: Vec::new(),
+            partial: false,
             translated: OnceLock::new(),
         });
         let cold = Arc::new(Pending::new(vec![shader.clone()], None, &hashes));

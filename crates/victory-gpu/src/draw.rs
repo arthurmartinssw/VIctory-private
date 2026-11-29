@@ -68,6 +68,9 @@ pub(crate) struct State {
     depth_bounds: Option<(f32, f32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// The threads of the dispatch being recorded, if its last group is
+    /// partial.
+    threads: Option<u32>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -768,6 +771,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
+                        None if u.slot == victory_shader::emit::DISPATCH_SLOT => self.threads.unwrap_or(u32::MAX),
                         None if is_root_view_offset(u) => {
                             // Where the root address lies in the copy its view shows.
                             let offset = match self.roots_ref(compute).get(usize::from(u.slot)) {
@@ -1098,6 +1102,23 @@ impl State {
     }
 
     /// Runs a dispatch on the host.
+    /// A dispatch of `threads`: of the groups they fill, and, where the last
+    /// is partial, with the pipeline whose lanes past them do not start.
+    pub(crate) fn dispatch_threads(&mut self, list: &HostList, threads: [u32; 3]) {
+        let Some(group) = crate::pipeline::group_size(self.pipeline as This) else {
+            once!("a dispatch by threads without a compute program");
+            return;
+        };
+        let [x, y, z] = [0, 1, 2].map(|i| threads[i].div_ceil(group[i].max(1)));
+        let whole = (0..3).all(|i| threads[i].is_multiple_of(group[i].max(1)));
+        if whole {
+            return self.dispatch(list, x, y, z);
+        }
+        self.threads = Some(threads[0]);
+        self.dispatch(list, x, y, z);
+        self.threads = None;
+    }
+
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -1105,7 +1126,11 @@ impl State {
             dropped(list, self.pipeline, "dispatch");
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let made = match self.threads {
+            Some(_) => crate::pipeline::host_pipeline_by_threads(self.pipeline as This),
+            None => crate::pipeline::host_pipeline(self.pipeline as This),
+        };
+        let Some(p) = made else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -3428,7 +3453,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             &st,
             &io,
             &res,
-            Options { view_marks: true },
+            Options { view_marks: true, ..Default::default() },
         )
         .unwrap();
         assert!(host_shader.view_marks);

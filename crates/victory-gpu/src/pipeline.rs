@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// For dispatches by threads (`victory_shader::emit::Options::partial`).
+    #[cfg(windows)]
+    partial: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -94,7 +97,20 @@ impl Shader {
             hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
             container: bytes.to_vec(),
             #[cfg(windows)]
+            partial: false,
+            #[cfg(windows)]
             translated: OnceLock::new(),
+        }
+    }
+
+    /// The shader for dispatches by threads; its hash, which names it in
+    /// logs and pipeline keys, says so.
+    #[cfg(windows)]
+    fn for_threads(&self) -> Shader {
+        Shader {
+            hash: format!("{} by threads", self.hash),
+            partial: true,
+            ..Shader::new(self.stage, &self.container)
         }
     }
 
@@ -121,7 +137,7 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
-                let (done, cached) = translate(&self.container);
+                let (done, cached) = translate(&self.container, self.partial);
                 let ms = started.elapsed().as_millis() as u64;
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
                 match &done {
@@ -177,8 +193,11 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
-fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
-    let (host, cached) = crate::shader_cache::host_shader(container);
+fn translate(container: &[u8], partial: bool) -> (Result<Translated, String>, bool) {
+    let (host, cached) = match partial {
+        true => crate::shader_cache::partial_shader(container),
+        false => crate::shader_cache::host_shader(container),
+    };
     (host.and_then(|host| with_resources(container, host)), cached)
 }
 
@@ -218,6 +237,12 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The same for dispatches by threads, from the first one on.
+    #[cfg(windows)]
+    by_threads: OnceLock<Arc<make::Pending>>,
+    /// A compute program's thread-group size.
+    #[cfg(windows)]
+    group: OnceLock<Option<[u32; 3]>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -254,6 +279,41 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// [`host_pipeline`] of a compute pipeline for dispatches by threads whose
+/// last group is partial (`victory_shader::emit::Options::partial`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_by_threads<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    make::ready(p.by_threads.get_or_init(|| {
+        Arc::new(make::Pending::new(
+            p.shaders.iter().map(|s| Arc::new(s.for_threads())).collect(),
+            None,
+            #[cfg(feature = "diagnostics")]
+            skip_hashes(),
+        ))
+    }))
+}
+
+/// The thread-group size of a title's compute pipeline.
+#[cfg(windows)]
+pub(crate) fn group_size(this: This) -> Option<[u32; 3]> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    *p.group.get_or_init(|| {
+        let c = victory_shader::Container::parse(&p.shaders.first()?.container).ok()?;
+        let part = c.part(victory_shader::FourCC::DXIL).or(c.part(victory_shader::FourCC::ACCC))?;
+        victory_shader::native_programs(part.data).ok()?.into_iter().find_map(|p| match p.io {
+            victory_shader::native::StageIo::Cs(cs) => Some(cs.threads),
+            _ => None,
+        })
+    })
 }
 
 /// Host pipelines queued and not made yet.
@@ -392,6 +452,10 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        by_threads: OnceLock::new(),
+        #[cfg(windows)]
+        group: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

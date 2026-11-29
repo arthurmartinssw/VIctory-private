@@ -59,6 +59,8 @@ pub enum Atom {
     Opaque(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// The dispatch has a thread in the lane ([`Program::partial`]).
+    Started,
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -706,7 +708,8 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let started = if p.partial { self.b.atom(Atom::Started, 0) } else { Bool::TRUE };
+            self.masks.insert((lo, hi), started);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =

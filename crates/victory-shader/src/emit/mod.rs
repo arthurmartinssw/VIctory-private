@@ -352,6 +352,10 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 /// names.
 pub const ROOT_VIEW_OFFSET: u32 = 4;
 
+/// [`UserData::slot`] of what the host passes of a dispatch by threads
+/// ([`Options::partial`]): dword 0, how many there are.
+pub const DISPATCH_SLOT: u8 = u8::MAX;
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -375,6 +379,12 @@ pub struct Options {
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
     pub view_marks: bool,
+    /// Compute for dispatches by threads (`DispatchX` with the hardware's
+    /// USE_THREAD_DIMENSIONS): the host runs whole groups, and lanes past
+    /// the threads it names ([`DISPATCH_SLOT`]) start outside EXEC, as the
+    /// console's last, partial group leaves them out. Programs count their
+    /// threads by it (the ray-tracing builder, with `s_bcnt1 exec`).
+    pub partial: bool,
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -404,7 +414,11 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (p, st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    if options.partial {
+        p.partial = true;
+        st = structure::structure(&p);
+    }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;

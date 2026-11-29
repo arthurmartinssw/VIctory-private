@@ -206,6 +206,8 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// [`Atom::Started`].
+    started: Option<V>,
     /// Handles of root SRVs and UAVs read as bounded views, by user-data
     /// dword ([`Lower::root_view`]).
     root_views: HashMap<u32, V>,
@@ -667,6 +669,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            started: None,
             user_data: None,
             user_reads: BTreeMap::new(),
             root_views: HashMap::new(),
@@ -1320,6 +1323,9 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
+        if p.partial {
+            self.partial().map_err(|w| unsupported(0, w))?;
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -1425,6 +1431,38 @@ impl<'a> Lower<'a> {
     fn has_done_export(&self, b: usize) -> bool {
         (0..self.x.p.blocks[b].insts.len())
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
+    }
+
+    /// Compute dispatched by threads: whether the dispatch has this thread,
+    /// by their count from the host.
+    fn partial(&mut self) -> Result<(), Why> {
+        let [n, 1, 1] = self.s.threads.ok_or("a partial dispatch that is not compute")? else {
+            return Err("a partial dispatch of groups in y or z");
+        };
+        let (Val::I32(group), Val::I32(thread)) = (self.compute_id("groupId.i32", 94, 0), self.thread_id(0)) else {
+            return Err("a thread id");
+        };
+        // Past every parameter's own dwords.
+        let index = self
+            .x
+            .native
+            .layout
+            .iter()
+            .map(|p| u32::from(p.user_data) + p.sgprs)
+            .max()
+            .unwrap_or(0);
+        let threads = self.user_at(UserData {
+            index,
+            slot: super::DISPATCH_SLOT,
+            root: RootType::Constants,
+            dword: 0,
+        });
+        let e = self.s.entry;
+        let k = self.s.m.i32(n);
+        let first = self.s.m.bin(e, Bin::Mul, group, k);
+        let id = self.s.m.bin(e, Bin::Add, first, thread);
+        self.started = Some(self.s.m.cmp(e, pred::IULT, id, threads));
+        Ok(())
     }
 
     /// Values of the program's input registers.
@@ -2611,6 +2649,7 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.i32((k >> 32) as u32);
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
+            Atom::Started => self.started.ok_or("the threads of a partial dispatch"),
             Atom::Opaque(_) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
         }
@@ -10429,7 +10468,7 @@ impl<'a> Lower<'a> {
                 | Atom::Phi(v)
                 | Atom::Quad(v)
                 | Atom::Opaque(v) => Some(v),
-                Atom::Constant(_) => None,
+                Atom::Constant(_) | Atom::Started => None,
             };
             if v.is_some_and(|v| tainted.contains(&v)) {
                 return true;

@@ -82,11 +82,26 @@ fn key(translator: &str, encoding: &[u8], limit: u32) -> [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    shader_as(container, false)
+}
+
+/// [`host_shader`] for dispatches by threads (`Options::partial`).
+pub(crate) fn partial_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    shader_as(container, true)
+}
+
+fn shader_as(container: &[u8], partial: bool) -> (Result<HostShader, String>, bool) {
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
-    let options = victory_shader::emit::Options { view_marks: true };
+    let options = victory_shader::emit::Options { view_marks: true, partial };
     let translate = |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     match CACHE.get() {
+        // The same container's other translation is another entry.
+        Some(cache) if partial => {
+            let mut build = *build();
+            build[0] ^= 0xFF;
+            cached(cache, &build, container, translate)
+        }
         Some(cache) => cached(cache, build(), container, translate),
         None => (translate(container), false),
     }
