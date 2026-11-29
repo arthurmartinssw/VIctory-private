@@ -773,22 +773,11 @@ impl Shadow {
     /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
     /// written.
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        self.copy_back_or_not(address, len, true)
-    }
-
-    /// After the submission ran: what its shaders wrote in the range stays
-    /// in the copy and does not go into title memory (they computed it
-    /// from memory with no copy, `crate::memory`).
-    pub(crate) fn keep_writes(&self, address: usize, len: usize) {
-        self.copy_back_or_not(address, len, false);
-    }
-
-    fn copy_back_or_not(&self, address: usize, len: usize, back: bool) -> usize {
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        if back && from < to {
+        if from < to {
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
             // By 64 KiB piece: the copy compared with its bytes before the
@@ -840,8 +829,49 @@ impl Shadow {
                 t.taken(&whole);
             }
         }
-        // Every submitted step that declared the range is done with it (one
-        // submission runs at a time), and the snapshot with the last range.
+        self.written(snapshot, address, len);
+        written
+    }
+
+    /// After the submission ran: what its shaders wrote in the range stays
+    /// in the copy and does not go into title memory (they computed it
+    /// from memory with no copy, `crate::memory`). Returns the runs of whole
+    /// title pages they may have written (start, bytes), but for ranges whose
+    /// shaders mark the pages they write (`marked`).
+    #[must_use = "the copy keeps the writes until they are dropped"]
+    pub(crate) fn keep_writes(&self, address: usize, len: usize, marked: bool) -> Vec<(usize, usize)> {
+        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let (from, to) = self.inside(address, len);
+        let start = self.start as usize;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = if marked { to } else { from };
+        while at < to {
+            let n = (PAGE - (start + at) % PAGE).min(to - at);
+            // A page the range has in part may be written past it by shaders
+            // that find it by address.
+            let kept = n == PAGE
+                && (!snapshot.compared.insert(start + at)
+                    || snapshot.get(at, at + n).is_some_and(|old| {
+                        // SAFETY: inside the mapping; only the submitting
+                        // thread writes it.
+                        *old == *unsafe { std::slice::from_raw_parts(self.data.add(at), n) }
+                    }));
+            if !kept {
+                let page = (start + at) & !(PAGE - 1);
+                match runs.last_mut() {
+                    Some((a, m)) if *a + *m == page => *m += PAGE,
+                    _ => runs.push((page, PAGE)),
+                }
+            }
+            at += n;
+        }
+        self.written(snapshot, address, len);
+        runs
+    }
+
+    /// Every submitted step that declared the range is done with it (one
+    /// submission runs at a time), and the snapshot with the last range.
+    fn written(&self, mut snapshot: std::sync::MutexGuard<'_, Snapshot>, address: usize, len: usize) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(&(address, address + len));
         if pending.is_empty() {
@@ -855,7 +885,6 @@ impl Shadow {
                 t.disarm();
             }
         }
-        written
     }
 
     /// After a submission whose shaders marked the 64 KiB title page at
@@ -1331,6 +1360,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
             .iter()
             .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
         {
+            crate::memory::drop_withheld(page, PAGE);
             continue;
         }
         let written = copy.copy_back_marked(page);
@@ -2211,6 +2241,20 @@ pub(crate) mod tests {
         assert_eq!((read(10), read(PAGE + 10)), (0xaa, 0), "page 1 held back");
         // SAFETY: a dword of the mapped bitmap.
         assert_eq!(unsafe { *(memory.data as *const u32).add((base + 1) / 32) } & 1 << ((base + 1) % 32), 0, "cleared");
+        // Marked in a range that is withheld: held back, and the copy takes
+        // that page from title memory again, not the rest of the range.
+        crate::memory::log_frame();
+        copy.update(p, len);
+        copy.writing(p, len, true);
+        copy.write_host((p + 11) as u64, &[0xcc]);
+        // SAFETY: a dword of the mapped bitmap.
+        unsafe { *(others.data as *mut u32).add(base / 32) |= 1 << (base % 32) };
+        copy_back_marks(&[(copy.clone(), p, len)], false);
+        assert!(copy.keep_writes(p, len, true).is_empty(), "marks say what was written");
+        assert_eq!(read(11), 0);
+        crate::memory::log_frame();
+        assert_eq!(copy.update(p, len), PAGE);
+        assert_eq!(copy.read_host(p as u64 + 8, 1)[0] >> 24, 0);
         unregister(p, p as u64);
     }
 
@@ -2241,7 +2285,7 @@ pub(crate) mod tests {
             c.update(start as usize, n as usize);
             c.writing(start as usize, n as usize, false);
             c.write_host(p as u64 + 16, &[0x22]);
-            c.keep_writes(start as usize, n as usize);
+            assert_eq!(c.keep_writes(start as usize, n as usize, false), [(p, PAGE)], "the page written alone");
         }
         crate::memory::drop_withheld(p + 16, 4);
         assert_eq!((byte(&outer), byte(&inner)), (0x22, 0x22), "frame N: the GPU's copies keep it");

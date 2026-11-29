@@ -18,6 +18,7 @@
 //! 0 is uploaded (every mip and array slice), depth and stencil planes are
 //! not.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -497,30 +498,115 @@ fn copies(
 /// and the subresources detiled into it.
 pub(crate) type Upload = (ID3D12Resource, u64, Vec<u32>);
 
-/// Runs `f(i)` for each `i` below `n` on up to a quarter of the CPUs (four
-/// at most: the title's own threads need the rest), here when that is
-/// fewer than two.
+/// Work several threads share ([`in_parallel`]).
+struct Job {
+    /// The caller's closure, which lives until no thread is at work on it.
+    work: *const (dyn Fn(usize) + Sync),
+    n: usize,
+    next: std::sync::atomic::AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+    /// Helpers at work on it.
+    busy: Mutex<usize>,
+    idle: std::sync::Condvar,
+}
+
+// SAFETY: `work` is `Sync` and only called while the caller waits.
+unsafe impl Send for Job {}
+// SAFETY: as above.
+unsafe impl Sync for Job {}
+
+impl Job {
+    fn run(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: the caller of `in_parallel` waits for this thread.
+        let work = unsafe { &*self.work };
+        loop {
+            let i = self.next.fetch_add(1, Relaxed);
+            if i >= self.n {
+                return;
+            }
+            work(i);
+        }
+    }
+}
+
+/// Jobs waiting for helpers, once for each wanted.
+static JOBS: (Mutex<VecDeque<Arc<Job>>>, std::sync::Condvar) = (Mutex::new(VecDeque::new()), std::sync::Condvar::new());
+
+fn jobs() -> std::sync::MutexGuard<'static, VecDeque<Arc<Job>>> {
+    JOBS.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until no helper is at work on a job, and none will be.
+struct Finish<'a>(&'a Arc<Job>);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        // Under the queue's lock helpers become busy: past this, none does.
+        jobs().retain(|j| !Arc::ptr_eq(j, self.0));
+        let mut busy = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy > 0 {
+            busy = self.0.idle.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Takes jobs for as long as the process runs.
+fn help() {
+    loop {
+        let job = {
+            let mut jobs = jobs();
+            let job = loop {
+                match jobs.pop_front() {
+                    Some(job) => break job,
+                    None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
+                }
+            };
+            *job.busy.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            job
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).is_err() {
+            job.panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        *job.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        job.idle.notify_all();
+    }
+}
+
+/// Runs `f(i)` for each `i` below `n` here and on up to a quarter of the CPUs
+/// (four at most: the title's own threads need the rest). The helpers stay:
+/// threads made for each call were a tenth of the submitting thread, which
+/// only waited for them (run perfil-1).
 pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(1, 4).min(n);
-    if threads < 2 {
+    static HELPERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let wanted = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(1, 4);
+        let made = |_: &usize| std::thread::Builder::new().name("victory helper".into()).spawn(help).is_ok();
+        (0..wanted).filter(made).count()
+    });
+    let helpers = (*HELPERS).min(n.saturating_sub(1));
+    if helpers == 0 {
         (0..n).for_each(f);
         return;
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    f(i);
-                }
-            });
-        }
+    let work: &(dyn Fn(usize) + Sync) = &f;
+    // SAFETY: only the lifetime goes; `Finish` outlasts every use.
+    let work = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(work) };
+    let job = Arc::new(Job {
+        work,
+        n,
+        next: Default::default(),
+        panicked: Default::default(),
+        busy: Mutex::new(0),
+        idle: Default::default(),
     });
+    let finish = Finish(&job);
+    jobs().extend((0..helpers).map(|_| job.clone()));
+    for _ in 0..helpers {
+        JOBS.1.notify_one();
+    }
+    job.run();
+    drop(finish);
+    assert!(!job.panicked.load(std::sync::atomic::Ordering::Relaxed), "a helper thread panicked");
 }
 
 /// [`Staging::refresh`] of each of `work`, those whose memory may have
@@ -854,6 +940,28 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every index once, from several callers at a time; a panic reaches the
+    /// caller, and the helpers outlive it.
+    #[test]
+    fn work_is_shared_once_each() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let sum = |n: usize| {
+            let seen: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            in_parallel(n, |i| {
+                seen[i].fetch_add(1, Relaxed);
+            });
+            assert!(seen.iter().all(|s| s.load(Relaxed) == 1), "{n}");
+        };
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || (0..200).for_each(|k| sum((k + t) % 40)));
+            }
+        });
+        let panicked = std::panic::catch_unwind(|| in_parallel(64, |i| assert!(i != 40)));
+        assert!(panicked.is_err());
+        sum(1000);
+    }
 
     #[test]
     fn subresource_len_stays_inside_staging_total() {
