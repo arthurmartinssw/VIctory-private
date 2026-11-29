@@ -1346,7 +1346,14 @@ impl Host {
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 match waited {
                     Ok(()) => {
-                        WaitForSingleObject(self.event, INFINITE);
+                        // Descriptors the title has copied for what comes
+                        // next meanwhile (the title's threads write views
+                        // while the GPU runs too): less is left to the next
+                        // submission's preparation, which the GPU idles in.
+                        if WaitForSingleObject(self.event, 2) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                            crate::descriptor::sync_heaps();
+                            WaitForSingleObject(self.event, INFINITE);
+                        }
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
@@ -2536,16 +2543,27 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
         self.pending.clear();
-        let mut total = 0;
-        for (shadow, from, to) in self.refreshes.drain(..) {
+        // Fewer cost less than the threads (a copy's refresh is ~20 us).
+        const SEVERAL: usize = 32;
+        let total = std::sync::atomic::AtomicUsize::new(0);
+        let update = |i: usize| {
+            let (shadow, from, to) = &self.refreshes[i];
             let started = std::time::Instant::now();
-            let copied = shadow.update(from, to - from);
+            let copied = shadow.update(*from, to - from);
             let us = started.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
-            crate::copystat::range(from, to - from, us, 0);
+            crate::copystat::range(*from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-            total += copied;
+            total.fetch_add(copied, Ordering::Relaxed);
+        };
+        // Each copy is in the batch once, and is all a refresh writes.
+        if self.refreshes.len() < SEVERAL {
+            (0..self.refreshes.len()).for_each(update);
+        } else {
+            crate::texture::in_parallel(self.refreshes.len(), update);
+        }
+        for (shadow, from, to) in self.refreshes.drain(..) {
             // Kept: the union with what was current if they touch, else
             // the larger.
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
@@ -2556,7 +2574,7 @@ impl Batch {
                 (*a, *b) = (from, to);
             }
         }
-        total
+        total.into_inner()
     }
 }
 
@@ -4170,6 +4188,35 @@ fn pump() {
 #[cfg(test)]
 mod batch {   // `mod tests` is already taken at the top of this file
     use super::Batch;
+
+    /// Enough refreshes for several threads: each copy takes its own page.
+    #[test]
+    fn many_copies_are_refreshed_at_once() {
+        use crate::watch::PAGE;
+        const N: usize = 100;
+        let p = crate::watch::tests::pool(N);
+        let at = |i: usize| p + i * PAGE;
+        for i in 0..N {
+            crate::shadow::register(at(i), at(i) as u64, PAGE as u64);
+            // SAFETY: a byte of our pool.
+            unsafe { (at(i) as *mut u8).write_volatile(i as u8) };
+        }
+        let copies: Vec<_> = (0..N).filter_map(|i| crate::shadow::find(at(i) as u64, PAGE as u64)).collect();
+        if copies.len() == N {
+            let mut batch = Batch::default();
+            for (i, c) in copies.iter().enumerate() {
+                batch.add(c, at(i), PAGE);
+            }
+            assert_eq!(batch.flush(), N * PAGE);
+            for (i, c) in copies.iter().enumerate() {
+                assert_eq!(c.read_host(at(i) as u64, 1)[0] as u8, i as u8);
+            }
+            assert_eq!(batch.flush(), 0, "nothing pending");
+        }
+        for i in 0..N {
+            crate::shadow::unregister(at(i), at(i) as u64);
+        }
+    }
 
     /// A host copy of tracked title memory: a submission whose lists all ask
     /// for it whole copies the one page the title wrote, once, and again

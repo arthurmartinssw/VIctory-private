@@ -124,6 +124,9 @@ struct Twin {
     stale: Mutex<Vec<(usize, usize)>>,
 }
 
+/// Within less than 1 GiB, only copies this large get twins.
+const LARGE_TWIN: u64 = 16 << 20;
+
 /// Video memory twins may take: `VICTORY_VRAM_COPIES` in MiB (unset or 0:
 /// none, shaders read every copy across the bus).
 fn twin_budget() -> u64 {
@@ -192,6 +195,11 @@ fn video_twin(bytes: u64) -> Option<(ID3D12Resource, Option<usize>)> {
 fn twin_for(staging: &ID3D12Resource) -> Option<(ID3D12Resource, Twin)> {
     // SAFETY: a live buffer.
     let bytes = unsafe { staging.GetDesc() }.Width;
+    // A small budget goes to the large copies: else the menu took all of it
+    // and none was left for the buffers of the ray tracing structures.
+    if twin_budget() < 1 << 30 && bytes < LARGE_TWIN {
+        return None;
+    }
     let (video, mapped) = video_twin(bytes)?;
     let stale = Mutex::new(vec![(0, bytes as usize)]);
     Some((video, Twin { staging: staging.clone(), bytes, mapped, stale }))

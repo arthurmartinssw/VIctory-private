@@ -238,6 +238,36 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
     }
 }
 
+/// `SetThreadGroupAffinity` succeeds and pins nothing: the title places its
+/// threads for the console's cores (Grand Theft Auto VI each of its own), and
+/// on a host with others, threads that must run at once shared a core while
+/// others idled. The previous affinity is the host's, as before the call.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    if affinity.is_null() {
+        return 0;
+    }
+    if !previous.is_null() && !host::thread_group_affinity(thread, previous) {
+        return 0;
+    }
+    // SAFETY: the title passes an affinity (checked non-null).
+    let mask = unsafe { affinity.read_unaligned() }.mask;
+    tracing::info!(mask = format_args!("{mask:#x}"), "a title thread's affinity left to the host");
+    1
+}
+
+/// `GROUP_AFFINITY`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
@@ -369,6 +399,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -393,6 +424,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -413,7 +445,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -443,6 +475,11 @@ mod host {
     pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
         // SAFETY: see above.
         unsafe { GetModuleFileNameA(module, out, size) }
+    }
+
+    pub(super) fn thread_group_affinity(thread: *mut c_void, out: *mut super::GroupAffinity) -> bool {
+        // SAFETY: see above.
+        unsafe { GetThreadGroupAffinity(thread, out.cast()) != 0 }
     }
 
     pub(super) fn set_last_error(code: u32) {
@@ -606,6 +643,19 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_threads_affinity_stays_the_hosts() {
+        // The current thread's pseudo handle.
+        let me = -2isize as *mut c_void;
+        let none = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+        let (mut before, mut after) = (none, none);
+        let one = GroupAffinity { mask: 1, ..none };
+        assert_eq!(SetThreadGroupAffinity(me, &one, &mut before), 1);
+        assert!(host::thread_group_affinity(me, &mut after));
+        assert!(after.mask == before.mask && after.mask != 0);
+        assert_eq!(SetThreadGroupAffinity(me, std::ptr::null(), std::ptr::null_mut()), 0);
+    }
 
     #[test]
     fn title_images_report_their_original_path() {
