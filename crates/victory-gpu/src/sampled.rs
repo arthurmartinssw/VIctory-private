@@ -39,6 +39,11 @@ struct Marks {
     pending_frame: AtomicU64,
     /// Last frame on which a readback copy was scheduled.
     last_copy_frame: AtomicU64,
+    /// When it was ([`crate::host::now_ms`]).
+    last_copy_ms: AtomicU64,
+    /// Frames of the last two copies read: what shaders sampled after the
+    /// latter is not known yet.
+    read: [AtomicU64; 2],
 }
 
 // SAFETY: the buffers and mapping live as long as the process; `readback_ptr`
@@ -52,6 +57,10 @@ static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 /// Readback cadence in frames (~0.5–1.5 s, well inside slot eviction's idle
 /// window of ~300 frames).
 const SWEEP_EVERY: u64 = 30;
+
+/// And at least this often: at 4 frames a second 30 of them are longer than
+/// the 3 s slot eviction waits, and every texture looked unread.
+const SWEEP_MS: u64 = 500;
 
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +109,8 @@ fn marks() -> Option<&'static Marks> {
                 pending_fence: AtomicU64::new(0),
                 pending_frame: AtomicU64::new(0),
                 last_copy_frame: AtomicU64::new(0),
+                last_copy_ms: AtomicU64::new(0),
+                read: [const { AtomicU64::new(0) }; 2],
             })
         })
         .as_ref()
@@ -215,9 +226,11 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         consume_readback(m, copy_frame);
     }
     let last = m.last_copy_frame.load(Relaxed);
-    if frame < last.saturating_add(SWEEP_EVERY) {
+    let now = crate::host::now_ms();
+    if frame < last.saturating_add(SWEEP_EVERY) && now < m.last_copy_ms.load(Relaxed).saturating_add(SWEEP_MS) {
         return false;
     }
+    m.last_copy_ms.store(now, Relaxed);
     m.last_copy_frame.store(frame, Relaxed);
     // SAFETY: `list` is open on the direct queue; `buffer` starts in COMMON
     // (implicitly promotes to COPY_SOURCE on CopyResource) and returns to
@@ -252,6 +265,7 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
     let stamp = (frame as u32).max(1);
+    m.read[1].store(m.read[0].swap(frame, Relaxed), Relaxed);
     let mut marked = 0u64;
     let watched = EVICTED_ANY.load(Relaxed);
     let mut again = Vec::new();
@@ -299,7 +313,7 @@ fn consume_readback(m: &Marks, frame: u64) {
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
         tracing::info!(
-            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
+            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames or {SWEEP_MS} ms; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
              {cold} were marked by no shader within its idle time ({} MB){}",
             bytes >> 20,
@@ -315,10 +329,11 @@ fn consume_readback(m: &Marks, frame: u64) {
     }
 }
 
-/// Whether a shader marked slot `index` in frame `cutoff` or later; `None`
-/// without marks.
+/// Whether a shader marked slot `index` in frame `cutoff` or later, or in the
+/// last two copies read if those are older; `None` without marks.
 pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
     let m = MARKS.get()?.as_ref()?;
+    let cutoff = known_cutoff(cutoff, m.read[1].load(Relaxed))?;
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
 }
 
@@ -333,6 +348,11 @@ pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
     }
     let cutoff = last.saturating_sub(frames);
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
+}
+
+/// `cutoff`, no later than the copy read before the last (0: none yet).
+fn known_cutoff(cutoff: u64, before_last: u64) -> Option<u64> {
+    (before_last != 0).then(|| cutoff.min(before_last))
 }
 
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
@@ -352,6 +372,18 @@ mod tests {
             assert!(null == 0 || w * 32 > null as usize, "{null}");
         }
         assert_eq!(used_words_for(0), SAMPLED_MARKS as usize);
+    }
+
+    /// At 4 fps slot eviction's 3 s are 12 frames and the marks of the last 30
+    /// are not read yet: a texture sampled in the last copies counts as sampled.
+    #[test]
+    fn frames_not_read_yet_do_not_make_a_texture_unread() {
+        use super::{known_cutoff, seen_since};
+        let (now, before_last) = (1000, 970);
+        assert_eq!(known_cutoff(now - 12, before_last), Some(970));
+        assert!(seen_since(985, known_cutoff(now - 12, before_last).unwrap()));
+        assert_eq!(known_cutoff(900, before_last), Some(900), "older ones as asked");
+        assert_eq!(known_cutoff(900, 0), None, "nothing read yet");
     }
 
     #[test]
