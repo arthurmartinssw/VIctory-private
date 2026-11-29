@@ -16,8 +16,9 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Bytes of one heap.
-const HEAP: u64 = 64 << 20;
+/// Bytes of one heap. Of 64 MiB, the textures left of earlier shots kept 1.0-1.3
+/// GB free in heaps not empty, on a card whose budget was used up.
+const HEAP: u64 = 16 << 20;
 /// Empty heaps kept for the next textures.
 const SPARE: usize = 2;
 /// Placement alignment of textures that are not render targets.

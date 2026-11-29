@@ -1543,9 +1543,14 @@ const NEVER: u64 = u64::MAX;
 /// title memory are given up least recently used first, until the card's
 /// use is back under [`BUDGET_LOW`].
 #[cfg(windows)]
-const BUDGET_HIGH: f64 = 0.90;
+const BUDGET_HIGH: f64 = 0.96;
 #[cfg(windows)]
-const BUDGET_LOW: f64 = 0.85;
+const BUDGET_LOW: f64 = 0.93;
+/// But for what the last few frames used: given up, it is made and uploaded
+/// again at once (285-355 MB a frame on an 8 GB card whose budget other
+/// programs had cut to 6.4 GB, run peq-1), and the driver pages less.
+#[cfg(windows)]
+const BUSY_FRAMES: u64 = 4;
 /// A texture made again within this many frames of being given up counts
 /// as remade soon ([`EVICTIONS`]): too eager an [`IDLE_MS`].
 #[cfg(windows)]
@@ -1664,6 +1669,7 @@ fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usiz
     let idle = |&(f, ms, _): &(u64, u64, u64)| frame.saturating_sub(f) >= IDLE_FRAMES && now.saturating_sub(ms) >= IDLE_MS;
     let (mut gone, mut rest): (Vec<usize>, Vec<usize>) = (0..uses.len()).partition(|&i| idle(&uses[i]));
     let mut over = over.saturating_sub(gone.iter().map(|&i| uses[i].2).sum());
+    rest.retain(|&i| frame.saturating_sub(uses[i].0) >= BUSY_FRAMES);
     rest.sort_by_key(|&i| uses[i].1);
     for i in rest {
         if over == 0 {
@@ -2479,14 +2485,16 @@ mod tests {
     #[test]
     fn idle_textures_go_and_past_the_budget_the_least_recently_used() {
         let (frame, now) = (1_000, 1_000_000);
-        let recent = (frame, now - 1_000, 10);
+        let recent = (frame - BUSY_FRAMES, now - 1_000, 10);
         let idle = (frame - IDLE_FRAMES, now - IDLE_MS, 10);
-        let older = (frame, now - 5_000, 30);
+        let older = (frame - BUSY_FRAMES, now - 5_000, 30);
         let uses = [recent, idle, older];
         assert_eq!(choose(&uses, frame, now, 0), vec![1], "idle only");
         assert_eq!(choose(&uses, frame, now, 10), vec![1], "the idle one covers the excess");
         assert_eq!(choose(&uses, frame, now, 11), vec![1, 2], "then the least recently used");
         assert_eq!(choose(&uses, frame, now, 1 << 20), vec![1, 2, 0], "all of them if need be");
+        let busy = (frame - 1, now - 9_000, 10);
+        assert!(choose(&[busy], frame, now, 1 << 20).is_empty(), "in use");
         let early = (frame - 1, now - IDLE_MS, 10);
         assert!(choose(&[early], frame, now, 0).is_empty(), "too few frames ago");
     }

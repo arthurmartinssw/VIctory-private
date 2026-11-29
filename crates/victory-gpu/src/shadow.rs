@@ -1551,14 +1551,21 @@ fn look_up(address: u64, end: u64) -> Option<Arc<Shadow>> {
         Some((_, Some(shadow))) => return Some(shadow),
         Some((key, None)) => key,
     };
-    let mut map = buffers();
-    // Released meanwhile: as if never found.
-    let Some(entry) = map.get_mut(&key) else {
-        drop(map);
-        return loose(address, end);
+    // Made without the lock, which every thread recording draws and the heap
+    // syncs wait for (a buffer takes the kernel up to a millisecond).
+    let len = {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(e) => e.end - key.0,
+            // Released meanwhile: as if never found.
+            None => return loose(address, end),
+        }
     };
-    if entry.shadow.is_none() {
-        let len = entry.end - key.0;
+    let made = if len <= SMALL {
+        // Views ending in the buffer's last 256 bytes fit; its elements are
+        // whole from its start.
+        slice_copy(key.0, len, len.next_multiple_of(256), len, None)?
+    } else {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(1 << 16))?;
@@ -1578,10 +1585,41 @@ fn look_up(address: u64, end: u64) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        entry.shadow = Some(Shadow::new(buffer, data, gpu, key.0, len));
-        changed();
+        Shadow::new(buffer, data, gpu, key.0, len)
+    };
+    let mut map = buffers();
+    // Released meanwhile: as if never found.
+    let Some(entry) = map.get_mut(&key) else {
+        drop(map);
+        return loose(address, end);
+    };
+    if entry.shadow.is_none() {
+        entry.shadow = Some(made);
+        if len > SMALL {
+            changed();
+        }
     }
     entry.shadow.clone()
+}
+
+/// Buffers up to this long share others' memory ([`Arena`]): the title makes
+/// ~90 a frame of 64 to 600 bytes, each 64 KiB of memory and a kernel call to
+/// make, with one of their own. Shaders do not find them by address ([`all`]).
+const SMALL: u64 = 1 << 10;
+
+/// A copy of `[address, address + len)` in `room` bytes of a shared buffer,
+/// from a whole number of `element`s in it.
+fn slice_copy(address: u64, len: u64, room: u64, element: u64, within: Option<&Shadow>) -> Option<Arc<Shadow>> {
+    let (buffer, data, gpu, slice, twin) = arena().take(room, element)?;
+    Some(match twin {
+        // A run of the shared buffer's twin, counted with it.
+        Some((video, video_gpu, mapped)) => {
+            let stale = Mutex::new(vec![(0, len as usize)]);
+            let twin = Twin { staging: buffer, bytes: 0, mapped, stale };
+            Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin), within)
+        }
+        None => Shadow::make(buffer, data, gpu, address, len, Some(slice), None, within),
+    })
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (Grand
@@ -1727,16 +1765,7 @@ fn exact(address: u64, len: u64, element: u64, within: &Shadow) -> Option<Arc<Sh
         *prune_at = (2 * map.len()).max(1024);
     }
     // A run of a shared buffer, its start a whole number of elements in.
-    let (buffer, data, gpu, slice, twin) = arena().take(len, element)?;
-    let shadow = match twin {
-        // A run of the shared buffer's twin, counted with it.
-        Some((video, video_gpu, mapped)) => {
-            let stale = Mutex::new(vec![(0, len as usize)]);
-            let twin = Twin { staging: buffer, bytes: 0, mapped, stale };
-            Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin), Some(within))
-        }
-        None => Shadow::make(buffer, data, gpu, address, len, Some(slice), None, Some(within)),
-    };
+    let shadow = slice_copy(address, len, len, element, Some(within))?;
     map.insert((address, len, element), Arc::downgrade(&shadow));
     #[cfg(feature = "diagnostics")]
     {
@@ -1853,9 +1882,11 @@ impl Arena {
     }
 }
 
-/// Every host copy of title memory made so far (buffers and windows).
+/// Every host copy of title memory made so far (buffers, but for small ones
+/// in shared memory, and windows).
 pub(crate) fn all() -> Vec<Arc<Shadow>> {
-    let mut all: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> =
+        buffers().values().filter_map(|e| e.shadow.clone()).filter(|s| s.slice.is_none()).collect();
     all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
 }

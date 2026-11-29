@@ -938,7 +938,9 @@ impl State {
             not_run("a root view outside title buffers");
             return None;
         };
-        let Some(offset) = u32::try_from(shadow.offset(address)).ok() else {
+        // Where the copy starts in its buffer, which may hold others.
+        let base = shadow.offset(shadow.range().0);
+        let Some(offset) = u32::try_from(shadow.offset(address) - base).ok() else {
             not_run("a root view 4 GiB or more into its copy");
             return None;
         };
@@ -982,7 +984,7 @@ impl State {
         let index = self.root_run.1;
         self.root_run.1 += 1;
         ROOT_VIEW_SLOTS.fetch_add(1, Ordering::Relaxed);
-        host.raw_view_at(index, Some(&shadow.buffer), 0, shadow.range().1 & !3, uav);
+        host.raw_view_at(index, Some(&shadow.buffer), base, shadow.range().1 & !3, uav);
         if uav {
             host.set_mark(index, shadow.mark_entry(shadow.range().0));
         }

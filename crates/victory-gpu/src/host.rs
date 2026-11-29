@@ -1255,6 +1255,7 @@ impl Host {
         crate::descriptor::sync_heaps();
         #[cfg(feature = "diagnostics")]
         drop(syncing);
+        let synced = started.elapsed();
         // Textures heap-indexing shaders may read, uploaded first by a list
         // of ours where their title memory changed.
         let heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = runs
@@ -1544,10 +1545,11 @@ impl Host {
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         tracing::debug!(
             target: "victory_gpu::submission",
-            "submission {}: {} lists, {:.1} ms preparing, {:.1} on the GPU, {:.1} copying back",
+            "submission {}: {} lists, {:.1} ms preparing ({:.1} heaps), {:.1} on the GPU, {:.1} copying back",
             *submitted,
             runs.len(),
             (prepared - started).as_secs_f64() * 1e3,
+            synced.as_secs_f64() * 1e3,
             gpu.as_secs_f64() * 1e3,
             copying.elapsed().as_secs_f64() * 1e3
         );
