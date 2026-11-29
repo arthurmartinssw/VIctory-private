@@ -78,8 +78,7 @@ pub(crate) struct Shadow {
     /// title memory there is older than the copy.
     pending: Mutex<std::collections::HashSet<(usize, usize)>>,
     /// The copy's bytes before the submission ran where its shaders write:
-    /// what the GPU wrote differs. Disjoint segments (offset, bytes) in
-    /// order, and the 64 KiB pieces (by title address) already compared.
+    /// what the GPU wrote differs.
     before: Mutex<Snapshot>,
     /// Its first bit in the buffer views' written-pages bitmap, one per
     /// 64 KiB title page it touches (tracked memory only): writes through
@@ -361,8 +360,64 @@ pub(crate) fn twin_downloads(ranges: &[(Arc<Shadow>, usize, usize)]) -> Option<I
     })
 }
 
-/// Snapshot segments (offset, bytes) and the pieces compared.
-type Snapshot = (Vec<(usize, Vec<u8>)>, std::collections::HashSet<usize>);
+/// A copy's bytes from before a submission, where its shaders write.
+#[derive(Default)]
+struct Snapshot {
+    /// Disjoint runs of the copy in order: (offset in it, length, where its
+    /// bytes start in `bytes`).
+    segments: Vec<(usize, usize, usize)>,
+    bytes: Vec<u8>,
+    /// The 64 KiB pieces (by title address) already compared.
+    compared: std::collections::HashSet<usize>,
+}
+
+impl Snapshot {
+    /// The first segment ending past `at`.
+    fn first(&self, at: usize) -> usize {
+        self.segments.partition_point(|&(a, n, _)| a + n <= at)
+    }
+
+    /// The parts of `[from, to)` it does not hold, in order.
+    fn missing(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let (mut parts, mut at) = (Vec::new(), from);
+        for &(a, n, _) in self.segments[self.first(from)..].iter().take_while(|s| s.0 < to) {
+            if at < a {
+                parts.push((at, a));
+            }
+            at = a + n;
+        }
+        if at < to {
+            parts.push((at, to));
+        }
+        parts
+    }
+
+    /// Adds the bytes of the copy from `at` on, none of which it holds.
+    fn add(&mut self, at: usize, bytes: &[u8]) {
+        let (i, start) = (self.first(at), self.bytes.len());
+        self.bytes.extend_from_slice(bytes);
+        match i.checked_sub(1).map(|i| &mut self.segments[i]) {
+            Some((a, n, s)) if *a + *n == at && *s + *n == start => *n += bytes.len(),
+            _ => self.segments.insert(i, (at, bytes.len(), start)),
+        }
+    }
+
+    /// The bytes of `[from, to)`, if it holds them all.
+    fn get(&self, from: usize, to: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let mut segments = self.segments[self.first(from)..].iter();
+        let &(a, n, s) = segments.next().filter(|s| s.0 <= from)?;
+        if to <= a + n {
+            return Some(self.bytes[s + from - a..s + to - a].into());
+        }
+        let mut whole = self.bytes[s + from - a..s + n].to_vec();
+        while from + whole.len() < to {
+            let at = from + whole.len();
+            let &(_, n, s) = segments.next().filter(|s| s.0 == at)?;
+            whole.extend_from_slice(&self.bytes[s..s + n.min(to - at)]);
+        }
+        Some(whole.into())
+    }
+}
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -636,8 +691,7 @@ impl Shadow {
     /// write this range. Its bytes are kept to tell later what the GPU wrote:
     /// per copy and submission, segments covering the ranges the submission
     /// declares (the world declares overlapping views of its 174 MB heap
-    /// dozens of times; one segment over all of them copied most of the
-    /// heap), in reused memory (fresh snapshots cost ~2.3 million page
+    /// dozens of times), in reused memory (fresh snapshots cost ~2.3 million page
     /// faults per world frame).
     ///
     /// With `marked`, nothing is kept: the pages are armed instead, so that
@@ -659,35 +713,21 @@ impl Shadow {
         // SAFETY: inside the mapping.
         let host = |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let segments = &mut before.0;
-        // The segments the range overlaps or touches.
-        let first = segments.partition_point(|(at, bytes)| at + bytes.len() < from);
-        let last = first + segments[first..].iter().take_while(|(at, _)| *at <= to).count();
-        if let [(at, bytes)] = &segments[first..last]
-            && *at <= from
-            && to <= at + bytes.len()
-        {
-            return;
+        // Only what earlier ranges left out: a world list declares hundreds
+        // of overlapping ranges of one 40 MB buffer (root UAVs), and rebuilt
+        // for each, its snapshot copied over 1 GB per frame.
+        for (a, b) in before.missing(from, to) {
+            #[cfg(feature = "diagnostics")]
+            let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SnapshotUs);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::SnapshotBytes, (b - a) as u64);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::snapshot(self.start, self.len, (b - a) as u64);
+            if before.bytes.capacity() == 0 {
+                before.bytes = pooled(self.len as usize);
+            }
+            before.add(a, host(a, b));
         }
-        let start = segments.get(first).filter(|_| first < last).map_or(from, |s| s.0.min(from));
-        let end = segments[first..last].last().map_or(to, |(at, bytes)| (at + bytes.len()).max(to));
-        #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SnapshotUs);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::SnapshotBytes, (end - start) as u64);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::snapshot(self.start, self.len, (end - start) as u64);
-        // Parts newly covered from the copy, the rest as it was taken.
-        let mut grown = pooled(end - start);
-        let mut at = start;
-        for (taken, bytes) in segments.drain(first..last) {
-            grown.extend_from_slice(host(at, taken));
-            grown.extend_from_slice(&bytes);
-            at = taken + bytes.len();
-            give_back(bytes);
-        }
-        grown.extend_from_slice(host(at, end));
-        segments.insert(first, (start, grown));
     }
 
     /// `[address, address + len)` expanded outward to 64 KiB page
@@ -727,15 +767,10 @@ impl Shadow {
 
     fn copy_back_or_not(&self, address: usize, len: usize, back: bool) -> usize {
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let (segments, compared) = &mut *snapshot;
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        if let Some((taken, before)) = segments.iter().find(|(at, bytes)| *at <= from && to <= at + bytes.len())
-            && back
-            && from < to
-        {
-            let before = &before[from - taken..to - taken];
+        if back && from < to {
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
             // By 64 KiB piece: the copy compared with its bytes before the
@@ -749,15 +784,19 @@ impl Shadow {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
                 let title = &mut title[..n];
                 // A whole piece is compared once per submission, whichever
                 // declared ranges overlap it: then what the GPU wrote there
                 // went back.
-                if n == PIECE && !compared.insert(start + at) {
+                if n == PIECE && !snapshot.compared.insert(start + at) {
                     at += n;
                     continue;
                 }
+                let Some(old) = snapshot.get(at, at + n) else {
+                    at += n;
+                    continue;
+                };
+                let old = &*old;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::CompareBytes, n as u64);
                 if host != old && crate::host::read_into((start + at) as *const u8, title) {
@@ -788,8 +827,10 @@ impl Shadow {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(&(address, address + len));
         if pending.is_empty() {
-            compared.clear();
-            for (_, bytes) in segments.drain(..) {
+            snapshot.compared.clear();
+            snapshot.segments.clear();
+            let bytes = std::mem::take(&mut snapshot.bytes);
+            if bytes.capacity() > 0 {
                 give_back(bytes);
             }
             if let Some(t) = &self.tracked {
@@ -943,13 +984,13 @@ impl Shadow {
         let mut sync_before = |a: usize, b: usize| {
             let Some(before) = &mut before else { return };
             let (a, b) = (a - start, b - start);
-            for (at, bytes) in before.0.iter_mut() {
-                let (s, e) = ((*at).max(a), (*at + bytes.len()).min(b));
-                if s < e {
-                    // SAFETY: inside the mapping.
-                    let host = unsafe { std::slice::from_raw_parts(self.data.add(s), e - s) };
-                    bytes[s - *at..e - *at].copy_from_slice(host);
-                }
+            let first = before.first(a);
+            let Snapshot { segments, bytes, .. } = &mut **before;
+            for &(at, n, kept) in segments[first..].iter().take_while(|s| s.0 < b) {
+                let (s, e) = (at.max(a), (at + n).min(b));
+                // SAFETY: inside the mapping.
+                let host = unsafe { std::slice::from_raw_parts(self.data.add(s), e - s) };
+                bytes[kept + s - at..kept + e - at].copy_from_slice(host);
             }
         };
         let mut copied = 0;
@@ -2002,6 +2043,23 @@ pub(crate) mod tests {
         assert_eq!((arena.chunks.len(), d.chunk), (2, 1));
     }
 
+    /// A snapshot takes each byte once, whichever order overlapping ranges
+    /// come in, and gives a range back only if it holds all of it.
+    #[test]
+    fn a_snapshot_holds_each_byte_once() {
+        let copy: Vec<u8> = (0..100).collect();
+        let mut s = Snapshot::default();
+        for (from, to) in [(40, 50), (10, 20), (15, 45), (50, 60), (0, 5), (80, 90), (30, 85)] {
+            for (a, b) in s.missing(from, to) {
+                s.add(a, &copy[a..b]);
+            }
+            assert_eq!(s.get(from, to).as_deref(), Some(&copy[from..to]));
+        }
+        assert_eq!(s.bytes.len(), 5 + 80);
+        assert_eq!(s.get(10, 90).as_deref(), Some(&copy[10..90]));
+        assert_eq!((s.get(4, 11), s.get(0, 6), s.get(89, 91), s.get(5, 8)), (None, None, None, None));
+    }
+
     /// Ranges shaders write far apart are kept apart (not the copy between
     /// them); what the GPU wrote goes back once, whichever overlapping
     /// ranges declared it, and nothing else does.
@@ -2015,14 +2073,18 @@ pub(crate) mod tests {
             return; // no host GPU here
         };
         copy.update(p, len);
-        let bytes = |s: &Shadow| s.before.lock().unwrap().0.iter().map(|(_, b)| b.len()).sum::<usize>();
+        let bytes = |s: &Shadow| {
+            let before = s.before.lock().unwrap();
+            assert_eq!(before.bytes.len(), before.segments.iter().map(|s| s.1).sum::<usize>());
+            before.bytes.len()
+        };
         copy.writing(p + 16, 64, false);
         copy.writing(p + 3 * PAGE, 100, false);
         assert_eq!(bytes(&copy), 164, "two segments");
         copy.writing(p + PAGE, 2 * PAGE, false);
         copy.writing(p + PAGE, PAGE, false);
         copy.writing(p + 80, 8, false);
-        assert_eq!(bytes(&copy), 72 + 2 * PAGE + 100, "merged where they overlap or touch");
+        assert_eq!(bytes(&copy), 72 + 2 * PAGE + 100, "no byte twice");
         // The GPU writes inside two ranges.
         copy.write_host((p + 20) as u64, &[1, 2, 3]);
         copy.write_host((p + PAGE + 5) as u64, &[9]);
@@ -2057,7 +2119,7 @@ pub(crate) mod tests {
         assert_eq!(copy.mark_entry(p as u64 + PAGE as u64 + 8), Some((base as u32 + 1, 8)));
         copy.update(p, len);
         copy.writing(p, len, true);
-        assert!(copy.before.lock().unwrap().0.is_empty(), "no snapshot");
+        assert!(copy.before.lock().unwrap().bytes.is_empty(), "no snapshot");
         // The shaders write a byte in each page; the title writes pages 1
         // and 2 meanwhile.
         copy.write_host((p + 10) as u64, &[0xaa]);

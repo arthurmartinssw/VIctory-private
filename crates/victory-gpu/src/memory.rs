@@ -266,6 +266,12 @@ struct Stats {
     missed_pages: u64,
     missed_regions: u64,
     first_missed: Vec<u64>,
+    /// Of the missed pages, those that are committed title memory, and the
+    /// programs of the lists that missed.
+    #[cfg(feature = "diagnostics")]
+    committed: u64,
+    #[cfg(feature = "diagnostics")]
+    missing: std::collections::BTreeMap<String, u64>,
 }
 
 static STATS: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
@@ -283,6 +289,12 @@ pub(crate) fn note_withheld(bytes: u64) {
 /// A draw or dispatch of `pipeline` uses title memory.
 pub(crate) fn note_use(pipeline: &str) {
     stats(|s| *s.uses.entry(pipeline.to_owned()).or_default() += 1);
+}
+
+/// A list whose programs are `pipelines` missed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_missing(pipelines: &std::collections::BTreeSet<String>) {
+    stats(|s| pipelines.iter().for_each(|p| *s.missing.entry(p.clone()).or_default() += 1));
 }
 
 /// Frames presented, and the last one in which a list using title memory
@@ -380,6 +392,14 @@ pub(crate) fn log_frame() {
         s.missed_regions,
         missed.join(" ")
     );
+    #[cfg(feature = "diagnostics")]
+    if !s.missing.is_empty() {
+        // The fewest lists' programs first: those every list has tell nothing.
+        let mut programs: Vec<(&String, &u64)> = s.missing.iter().collect();
+        programs.sort_by_key(|&(_, n)| *n);
+        let programs: Vec<String> = programs.iter().take(24).map(|(p, n)| format!("{n} {p}")).collect();
+        tracing::info!("  missed pages of committed title memory: {}; lists that missed, by program: {}", s.committed, programs.join(", "));
+    }
 }
 
 /// Our view heap for lists that bind none of the title's (dynamic slots
@@ -695,6 +715,10 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                     _ => {
                         pages += 1;
                         missed.push(at);
+                        #[cfg(feature = "diagnostics")]
+                        if crate::texture::committed(at as *const u8, 1 << 16) {
+                            stats(|s| s.committed += 1);
+                        }
                     }
                 }
             }

@@ -39,6 +39,38 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
+/// The lists run just before a submission's lists ([`HostList::prelude`]),
+/// made on first use and all recorded into one allocator, which each
+/// submission starts over (the one before has run). An allocator of its own
+/// for each of the title's host lists held 1 MB of system memory each.
+struct Preludes {
+    allocator: ID3D12CommandAllocator,
+    lists: Vec<ID3D12GraphicsCommandList>,
+    used: usize,
+}
+
+impl Preludes {
+    /// The submission's next prelude, open.
+    ///
+    /// # Safety
+    /// The submission's earlier preludes are closed, those of earlier
+    /// submissions have run.
+    unsafe fn next(&mut self, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
+        // SAFETY: as the caller says.
+        unsafe {
+            if self.used == 0 {
+                self.allocator.Reset()?;
+            }
+            match self.lists.get(self.used) {
+                Some(list) => list.Reset(&self.allocator, None)?,
+                None => self.lists.push(device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &self.allocator, None)?),
+            }
+        }
+        self.used += 1;
+        Ok(self.lists[self.used - 1].clone())
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     pub(crate) depth_bounds_supported: bool,
@@ -46,6 +78,7 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    preludes: Mutex<Preludes>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -211,6 +244,11 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        let preludes = Mutex::new(Preludes {
+            allocator: device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+            lists: Vec::new(),
+            used: 0,
+        });
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -253,6 +291,7 @@ fn create() -> windows::core::Result<Host> {
             queue,
             fence,
             submitted: Mutex::new(0),
+            preludes,
             event,
             rtvs,
             rtv_size,
@@ -795,7 +834,7 @@ pub(crate) struct HostList {
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
-    /// submission, in `prelude`. Holding the copies keeps every texture the
+    /// submission, in [`HostList::prelude`]. Holding the copies keeps every texture the
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
@@ -812,8 +851,6 @@ pub(crate) struct HostList {
     /// The draw or dispatch being recorded runs a program using title
     /// memory ([`HostList::writer_uses_memory`]).
     memory_writer: std::sync::atomic::AtomicBool,
-    /// The list that runs those transitions just before this one.
-    prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// Which list this is, for the name that tells it apart in device-removed
@@ -893,6 +930,17 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
 
 /// The id of the next host list (see [`HostList::is_node`]).
 static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Host lists there are (each holds at least 1 MB of system memory).
+#[cfg(feature = "diagnostics")]
+static LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for HostList {
+    fn drop(&mut self) {
+        LISTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// The name a host list gets with device-removed data on.
 fn list_name(id: u64) -> String {
@@ -1134,17 +1182,9 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude_allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let prelude: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &prelude_allocator,
-                None,
-            )?;
-            prelude.Close()?;
             let id = NEXT_LIST.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            LISTS.fetch_add(1, Ordering::Relaxed);
             name(&list, || list_name(id));
             Ok(HostList {
                 allocator,
@@ -1157,7 +1197,6 @@ impl Host {
                 rebind: false.into(),
                 ours: false.into(),
                 memory_writer: false.into(),
-                prelude: (prelude_allocator, prelude),
                 pipelines: Mutex::default(),
                 id,
                 budget: OnceLock::new(),
@@ -1258,12 +1297,13 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::default();
+        self.preludes.lock().unwrap_or_else(|e| e.into_inner()).used = 0;
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::PreludeUs);
-            if let Some(prelude) = list.prelude() {
+            if let Some(prelude) = list.prelude(self) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -1399,6 +1439,10 @@ impl Host {
             .map(|list| list.deferred().missed.iter().any(|check| check()))
             .collect();
         crate::memory::note_submission(missed.contains(&true));
+        #[cfg(feature = "diagnostics")]
+        for (list, _) in runs.iter().zip(&missed).filter(|(_, missed)| **missed) {
+            crate::memory::note_missing(&list.pipelines.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         let withholding = crate::memory::withholding();
         for (list, &missed) in runs.iter().zip(&missed) {
             let deferred = list.deferred();
@@ -1963,7 +2007,7 @@ impl HostList {
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(&self, host: &Host) -> Option<ID3D12CommandList> {
         // Depth textures and their twins first, from their real states and
         // back: the side each first use needs, made newer.
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -1992,17 +2036,17 @@ impl HostList {
             left();
             return None;
         }
-        let (allocator, list) = &self.prelude;
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        let mut preludes = host.preludes.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no prelude of an earlier submission is executing (every
+        // submission is waited for), those of this one are closed; the
+        // textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            preludes.next(&host.device).and_then(|list| {
                 for (depth, to_depth) in &copies {
                     let Some(Some(twin)) = depth.twin.get() else { continue };
                     // From each texture's real state to the copy's and back.
                     let mut back = Vec::new();
-                    twin.copy(list, depth, *to_depth, &mut |t, wanted| {
+                    twin.copy(&list, depth, *to_depth, &mut |t, wanted| {
                         let real = t.state.load(Ordering::Relaxed);
                         let wanted = legal_state(&t.texture, wanted);
                         (real != wanted).then(|| {
@@ -2023,14 +2067,15 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
-                list.Close()
+                list.Close()?;
+                list.cast()
             })
         };
         left();
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+        match recorded {
+            Ok(list) => Some(list),
+            Err(e) => fail(format_args!("a host state prelude did not record ({e})")),
         }
-        list.cast().ok()
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -3188,13 +3233,14 @@ impl Meter {
                     tracing::info!(
                         "video memory: {local:.0} MB of a {budget:.0} MB budget on the card, \
                          {system:.0} MB of {system_budget:.0} MB in system memory; process commit {:.0} MB, \
-                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB",
+                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB; {} host lists",
                         commit as f64 / 1e6,
                         working_set as f64 / 1e6,
                         crate::copystat::HEAP_BYTES.load(Ordering::Relaxed) as f64 / 1e6,
                         crate::resource::PLACED_BYTES.load(Ordering::Relaxed) as f64 / 1e6,
                         crate::list::UPLOADS[0].load(Ordering::Relaxed),
                         crate::list::UPLOADS[1].load(Ordering::Relaxed) as f64 / 1e6,
+                        LISTS.load(Ordering::Relaxed),
                     );
                 }
                 let [gpu, title] = crate::resource::texture_census().map(|r| r.map(|b| b as f64 / 1e6));

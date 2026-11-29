@@ -206,7 +206,12 @@ fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
             (c.current, c.used) = (c.current + 1, 0);
             continue;
         }
-        let (buffer, data) = host()?.upload_buffer(CHUNK)?;
+        let Some((buffer, data)) = host()?.upload_buffer(CHUNK) else {
+            // Memory short of a chunk may still have this much (or a buffer
+            // of an earlier submission does).
+            drop(c);
+            return staging_buffer(size).map(|(b, data)| (b, 0, data));
+        };
         crate::host::name(&buffer, || "texture staging chunk".into());
         c.all.push((buffer, data as usize));
     }
