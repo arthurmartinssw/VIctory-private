@@ -42,6 +42,15 @@ pub(crate) struct Viewed {
     inner: Mutex<Inner>,
 }
 
+/// Counts the changes of what textures heaps view and which of them shaders
+/// read: [`uploads`] gathers them again when it changed.
+static TEXTURES: AtomicU64 = AtomicU64::new(0);
+
+/// Shaders read textures through the heaps that they had not.
+pub(crate) fn textures_changed() {
+    TEXTURES.fetch_add(1, Relaxed);
+}
+
 type Range = (usize, u64, u64, bool);
 
 /// A merged range: copy, start, bytes, unordered access, the copy's bit in
@@ -135,9 +144,13 @@ impl Inner {
             }
             Seen::Texture(r) => {
                 let n = self.textures.entry(*r).or_insert(0);
+                if *n == 0 {
+                    textures_changed();
+                }
                 step(n);
                 if *n == 0 {
                     self.textures.remove(r);
+                    textures_changed();
                 }
             }
             Seen::Left(_) => {}
@@ -244,6 +257,51 @@ pub(crate) fn uploads(
             work.push((staging.clone(), copy.clone()));
         }
     }
+    // Gathered once a frame, and when they change: asked of each of ~2,000
+    // textures at every submission, it was 17 ms a frame.
+    static GATHERED: Mutex<Option<Gathered>> = Mutex::new(None);
+    let mut gathered = GATHERED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut of: Vec<usize> = heaps.iter().map(|v| Arc::as_ptr(v) as usize).collect();
+    of.sort_unstable();
+    of.dedup();
+    let now = (crate::queue::presented(), TEXTURES.load(Relaxed), of);
+    if cfg!(test) || gathered.as_ref().is_none_or(|g| g.0 != now) {
+        *gathered = Some((now, gather(heaps)));
+    }
+    for (staging, texture) in gathered.iter().flat_map(|g| &g.1) {
+        // Its contents are the host's since a host copy wrote it.
+        if staging.maybe_changed() && !texture.host_written.load(Relaxed) && staged.insert(Arc::as_ptr(staging)) {
+            work.push((staging.clone(), texture.clone()));
+        }
+    }
+    drop(gathered);
+    let mut recorded = false;
+    // The textures copied into stay alive in `work` until recorded.
+    let mut readable = Vec::new();
+    for ((staging, copy), upload) in work.iter().zip(crate::texture::refresh_all(&work)) {
+        if let Some(upload) = upload {
+            readable.extend(crate::texture::record_upload(list, copy, staging, &upload));
+            recorded = true;
+            #[cfg(feature = "diagnostics")]
+            UPLOADED.fetch_add(1, Relaxed);
+        }
+    }
+    if !readable.is_empty() {
+        // SAFETY: an open list; the barriers name live textures.
+        unsafe { list.list.ResourceBarrier(&readable) };
+    }
+    list.close();
+    // A list recording nothing is not run (its reset next time is fine).
+    recorded.then_some(Uploads(guard))
+}
+
+/// What the textures of a frame were gathered for (the frame, the count of
+/// changes, the heaps), and they.
+type Gathered = ((u64, u64, Vec<usize>), Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>);
+
+/// The textures `heaps` view that may be brought up.
+fn gather(heaps: &[Arc<Viewed>]) -> Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)> {
+    let mut work = Vec::new();
     let mut done = std::collections::HashSet::new();
     for viewed in heaps {
         let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,35 +324,12 @@ pub(crate) fn uploads(
             if !texture.used_recently() {
                 continue;
             }
-            // Its contents are the host's since a host copy wrote it.
-            if texture.host_written.load(Relaxed) {
-                continue;
-            }
-            if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
-                && staged.insert(Arc::as_ptr(&staging))
-            {
+            if let Some(staging) = crate::texture::staging(r as This, &texture.texture) {
                 work.push((staging, texture));
             }
         }
     }
-    let mut recorded = false;
-    // The textures copied into stay alive in `work` until recorded.
-    let mut readable = Vec::new();
-    for ((staging, copy), upload) in work.iter().zip(crate::texture::refresh_all(&work)) {
-        if let Some(upload) = upload {
-            readable.extend(crate::texture::record_upload(list, copy, staging, &upload));
-            recorded = true;
-            #[cfg(feature = "diagnostics")]
-            UPLOADED.fetch_add(1, Relaxed);
-        }
-    }
-    if !readable.is_empty() {
-        // SAFETY: an open list; the barriers name live textures.
-        unsafe { list.list.ResourceBarrier(&readable) };
-    }
-    list.close();
-    // A list recording nothing is not run (its reset next time is fine).
-    recorded.then_some(Uploads(guard))
+    work
 }
 
 /// The upload list, used under its lock only.

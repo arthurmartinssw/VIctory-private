@@ -828,8 +828,9 @@ pub(crate) struct HostList {
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
     /// The list's enhanced barriers, where the host has them.
     enhanced: Option<ID3D12GraphicsCommandList7>,
-    /// A dispatch ran since the last barrier on shader writes: indirect
-    /// arguments it may have written are not ready.
+    /// A dispatch ran since the last barrier on shader writes (or may have, in
+    /// a list before this one): indirect arguments it may have written are
+    /// not ready.
     dispatched: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1211,7 +1212,7 @@ impl Host {
                 allocator,
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
                 enhanced: if self.enhanced_barriers() { list.cast().ok() } else { None },
-                dispatched: false.into(),
+                dispatched: true.into(),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -1916,6 +1917,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         *self.deferred() = Deferred::default();
+        self.dispatched.store(true, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -2045,12 +2047,14 @@ impl HostList {
     /// makes them readable as arguments is the driver's shader write barrier.
     pub(crate) fn shader_writes_done(&self) {
         self.dispatched.store(false, Ordering::Relaxed);
+        // SAFETY: an open list; no resource named.
+        unsafe { self.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
         if let Some(l) = &self.enhanced {
             let all = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                 AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -2059,10 +2063,7 @@ impl HostList {
             };
             // SAFETY: an open list; the barrier lives through the call.
             unsafe { l.Barrier(&[group]) };
-            return;
         }
-        // SAFETY: an open list; no resource named.
-        unsafe { self.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
     }
 
     /// A dispatch was recorded.
@@ -2727,17 +2728,56 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
-/// Copies `len` bytes from `src` to `dst` in the kernel: false if a source
-/// page is not readable or a destination page not writable (the bytes
-/// before that page may have been copied).
+/// Copies `len` bytes from `src` to `dst`: false if a source page is not
+/// readable or a destination page not writable (the bytes before that page
+/// may have been copied).
+///
+/// In user mode, a fault in the copy ending it (`crate::watch`'s handler): the
+/// kernel's copy (`ReadProcessMemory`) locks and maps every 56 KB it copies
+/// and unmaps them on every core, ~25 us a page, and its threads wait for
+/// each other.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut done = 0;
+    crate::watch::install();
     // SAFETY: the destination is `len` bytes the caller may write, host
-    // memory or title memory; the kernel checks both ranges, and a page it
-    // cannot read or write fails the call instead of faulting.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    // memory or title memory; a page that cannot be read or written ends the
+    // copy through the handler.
+    unsafe { victory_try_copy(dst, src, len) != 0 }
+}
+
+// `victory_try_copy(dst, src, len)`: 1, or 0 where the copy faulted (the
+// handler continues a fault at `victory_try_copy_at` at `victory_try_copy_failed`).
+std::arch::global_asm!(
+    ".globl victory_try_copy",
+    ".globl victory_try_copy_at",
+    ".globl victory_try_copy_failed",
+    "victory_try_copy:",
+    "push rsi",
+    "push rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "victory_try_copy_at:",
+    "rep movsb",
+    "mov eax, 1",
+    "pop rdi",
+    "pop rsi",
+    "ret",
+    "victory_try_copy_failed:",
+    "xor eax, eax",
+    "pop rdi",
+    "pop rsi",
+    "ret",
+);
+
+unsafe extern "system" {
+    fn victory_try_copy(dst: *mut u8, src: *const u8, len: usize) -> i32;
+    fn victory_try_copy_at();
+    fn victory_try_copy_failed();
+}
+
+/// Where to continue a fault at `rip`, if it is [`read`]'s.
+pub(crate) fn copy_failed(rip: u64) -> Option<u64> {
+    (rip == victory_try_copy_at as *const () as u64).then_some(victory_try_copy_failed as *const () as u64)
 }
 
 /// Copies host memory into title memory after a submission (what shaders

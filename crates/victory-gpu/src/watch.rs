@@ -896,8 +896,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+pub(crate) fn install() {
+    use windows_sys::Win32::Foundation::{
+        EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
@@ -905,12 +907,22 @@ fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // A copy of ours met memory it cannot read or write: it ends.
+        let ends = || {
+            // SAFETY: the context of the exception being dispatched.
+            let context = unsafe { &mut *(*info).ContextRecord };
+            let at = crate::host::copy_failed(context.Rip)?;
+            context.Rip = at;
+            Some(EXCEPTION_CONTINUE_EXECUTION)
+        };
         const WRITE: usize = 1;
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
-            return EXCEPTION_CONTINUE_SEARCH;
+            let memory = [EXCEPTION_ACCESS_VIOLATION, STATUS_GUARD_PAGE_VIOLATION, EXCEPTION_IN_PAGE_ERROR]
+                .contains(&(r.ExceptionCode as _));
+            return if memory { ends() } else { None }.unwrap_or(EXCEPTION_CONTINUE_SEARCH);
         }
         let at = r.ExceptionInformation[1];
         #[cfg(feature = "diagnostics")]
@@ -924,10 +936,12 @@ fn install() {
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        if writable(at) {
+        let writable = writable(at);
+        drop(g);
+        if writable {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
-            EXCEPTION_CONTINUE_SEARCH
+            ends().unwrap_or(EXCEPTION_CONTINUE_SEARCH)
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

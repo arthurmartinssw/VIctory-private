@@ -918,31 +918,40 @@ impl Shadow {
         let n = to - from;
         // SAFETY: inside the mapping; only the submitting thread writes it.
         let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
-        let mut title = vec![0u8; n];
-        if !crate::host::read_into(from as *const u8, &mut title) {
-            return 0;
+        // The thread's own page: fresh memory for each was a fault per 4 KB.
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let written = match &saved {
-            // The title's bytes are the copy's from before: what differs is
-            // the shaders'.
-            None => (*host != title[..]).then_some(host.as_ptr()),
-            Some(before) => {
-                let before = &before[from - page..to - page];
-                let merged = merge_writeback(&mut title, host, before).then_some(title.as_ptr());
-                // The merge gave the copy the title's bytes.
-                self.stale(from - start, to - start);
-                merged
+        let written = TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let title = &mut title[..n];
+            if !crate::host::read_into(from as *const u8, title) {
+                return None;
             }
-        };
-        if let Some(bytes) = written {
-            let _writing = crate::watch::writing(from, n);
-            crate::host::write_mapped(from as *mut u8, bytes, n);
-        }
+            let written = match &saved {
+                // The title's bytes are the copy's from before: what differs is
+                // the shaders'.
+                None => (*host != *title).then_some(host.as_ptr()),
+                Some(before) => {
+                    let before = &before[from - page..to - page];
+                    let merged = merge_writeback(title, host, before).then_some(title.as_ptr());
+                    // The merge gave the copy the title's bytes.
+                    self.stale(from - start, to - start);
+                    merged
+                }
+            };
+            if let Some(bytes) = written {
+                let _writing = crate::watch::writing(from, n);
+                crate::host::write_mapped(from as *mut u8, bytes, n);
+            }
+            Some(written.is_some())
+        });
+        let Some(written) = written else { return 0 };
         // Equal to title memory now: taken, unless it holds the page in part.
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
-        written.map_or(0, |_| n)
+        if written { n } else { 0 }
     }
 
     /// Whether the title wrote none of the copy's memory since the copy took
@@ -1465,11 +1474,14 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    new_version(start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if buffers().remove(&(start, resource)).is_some_and(|e| e.shadow.is_some()) {
+    let Some(e) = buffers().remove(&(start, resource)) else { return };
+    new_version(start, e.end - start);
+    if e.shadow.is_some() {
         changed();
     }
 }
@@ -1478,6 +1490,52 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    // The thread's last answers: a heap sync asks three times for each of the
+    // ~20,000 views it makes a frame, and lists for the same buffers draw
+    // after draw; looked up, each is a walk back over up to 64 buffers.
+    /// An address asked for, its end, the version answered at and the answer.
+    type Answer = (u64, u64, u64, std::sync::Weak<Shadow>);
+    thread_local! {
+        static FOUND: std::cell::RefCell<Vec<Answer>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const KEPT: usize = 1 << 10;
+    let slot = ((address >> 4) ^ (address >> 14) ^ (len << 3)) as usize % KEPT;
+    let version = version(address);
+    let kept = FOUND.with_borrow(|f| {
+        f.get(slot).filter(|f| (f.0, f.1, f.2) == (address, end, version)).and_then(|f| f.3.upgrade())
+    });
+    if kept.is_some() {
+        return kept;
+    }
+    let found = look_up(address, end);
+    if let Some(shadow) = &found {
+        FOUND.with_borrow_mut(|f| {
+            if f.is_empty() {
+                f.resize(KEPT, (0, 0, 0, std::sync::Weak::new()));
+            }
+            f[slot] = (address, end, version, Arc::downgrade(shadow));
+        });
+    }
+    found
+}
+
+/// Counts, by the MiB of title memory (several share one), the title buffers
+/// that came and went there: what [`find`] answered may differ when it
+/// changed.
+static VERSIONS: [std::sync::atomic::AtomicU64; 1 << 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 12];
+
+fn version(address: u64) -> u64 {
+    VERSIONS[(address >> 20) as usize % VERSIONS.len()].load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn new_version(start: u64, len: u64) {
+    let (first, last) = (start >> 20, (start + len.max(1) - 1) >> 20);
+    for mib in (first..=last).take(VERSIONS.len()) {
+        VERSIONS[mib as usize % VERSIONS.len()].fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn look_up(address: u64, end: u64) -> Option<Arc<Shadow>> {
     // Read by every title thread recording draws and by heap syncs; written
     // only as buffers and copies come and go.
     let found = {
