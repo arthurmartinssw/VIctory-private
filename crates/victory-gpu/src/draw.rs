@@ -768,7 +768,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
-                        None if u.dword == victory_shader::emit::ROOT_VIEW_OFFSET => {
+                        None if is_root_view_offset(u) => {
                             // Where the root address lies in the copy its view shows.
                             let offset = match self.roots_ref(compute).get(usize::from(u.slot)) {
                                 Some(&Root::View(address)) => crate::shadow::find(address, 1)
@@ -2008,9 +2008,16 @@ fn describe(view: Option<&View>) -> String {
     }
 }
 
-/// A user-data entry that takes the heap index of a root view's view.
+/// A user-data entry that takes a root view's heap index or its offset
+/// there. Only of root descriptors: the dword of root constants is which of
+/// them it is, and may be any of those numbers.
 fn is_root_view(u: &victory_shader::emit::UserData) -> bool {
     u.root == RootType::Descriptor && u.dword >= victory_shader::emit::ROOT_SRV_VIEW
+}
+
+/// Those that take its offset.
+fn is_root_view_offset(u: &victory_shader::emit::UserData) -> bool {
+    is_root_view(u) && u.dword == victory_shader::emit::ROOT_VIEW_OFFSET
 }
 
 /// Whether a shader reads root views through views the host makes.
@@ -2050,6 +2057,23 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::core::s;
+
+    /// A fifth root constant (dword 4) is no root view's offset: dispatches
+    /// of shaders with one were dropped (the BVH builder's).
+    #[test]
+    fn root_constants_are_not_root_views() {
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        let entry = |root, dword| UserData { index: dword, slot: 0, root, dword };
+        for root in [RootType::Constants, RootType::Table] {
+            for dword in 0..8 {
+                assert!(!is_root_view(&entry(root, dword)) && !is_root_view_offset(&entry(root, dword)));
+            }
+        }
+        let of = |dword| (is_root_view(&entry(RootType::Descriptor, dword)), is_root_view_offset(&entry(RootType::Descriptor, dword)));
+        assert_eq!([0, 1].map(of), [(false, false); 2], "its address");
+        assert_eq!([ROOT_SRV_VIEW, ROOT_UAV_VIEW].map(of), [(true, false); 2]);
+        assert_eq!(of(ROOT_VIEW_OFFSET), (true, true));
+    }
 
     /// Reads 16 dwords 64 bytes apart from `offset` past the root view
     /// (heap index in the table) as the translated shaders do: the root
