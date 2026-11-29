@@ -121,7 +121,8 @@ pub(crate) fn recycle() {
     {
         let mut c = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
         (c.current, c.used) = (0, 0);
-        c.all.truncate(CHUNKS_KEPT);
+        let full = crate::host::video_memory().is_some_and(|[_, (used, budget)]| used > SYSTEM_HIGH * budget);
+        c.all.truncate(if full { CHUNKS_KEPT_FULL } else { CHUNKS_KEPT });
     }
     let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let b = &mut *b;
@@ -181,6 +182,10 @@ static CHUNKS: Mutex<Chunks> = Mutex::new(Chunks { all: Vec::new(), current: 0, 
 const CHUNK: u64 = 32 << 20;
 /// Chunks kept between submissions (more are made while one needs them).
 const CHUNKS_KEPT: usize = 16;
+/// Past [`SYSTEM_HIGH`] of the GPU's system memory budget (half the RAM: on
+/// 16 GB the world fills it, and host copies of title memory fail).
+const CHUNKS_KEPT_FULL: usize = 2;
+const SYSTEM_HIGH: f64 = 0.85;
 
 /// `size` bytes of staging space: a buffer, the offset of the space in it
 /// (a multiple of 512, as texture copies need) and its mapping there.

@@ -1420,13 +1420,35 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// allocations if memory use grows.
 const WINDOW: u64 = 4 << 20;
 
+/// Bytes across two windows that get a copy of their own pages; more get
+/// one of whole windows.
+const ACROSS: u64 = 1 << 20;
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let start = address & !(WINDOW - 1);
-    let len = end.next_multiple_of(WINDOW) - start;
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if end <= start + WINDOW || end - address > ACROSS {
+        return window(&mut map, start, end.next_multiple_of(WINDOW) - start);
+    }
+    // Across two windows: a copy of the pages it touches (copies of both
+    // windows took 560 MB of the world's 4.4 GB). The windows are made too,
+    // as shaders find title memory by address in any copy.
+    for at in [start, start + WINDOW] {
+        window(&mut map, at, WINDOW);
+    }
+    if let Some((_, shadow)) = map.range(..=(address, u64::MAX)).rev().take(64).find(|((at, len), _)| at + len >= end) {
+        return Some(shadow.clone());
+    }
+    let start = address & !(PAGE as u64 - 1);
+    let len = end.next_multiple_of(PAGE as u64) - start;
+    window(&mut map, start, len)
+}
+
+/// The copy of `[start, start + len)` in `map`, made on first use.
+fn window(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, start: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());
     }
@@ -1797,6 +1819,28 @@ pub(crate) mod tests {
         unregister(pool, pool as u64);
         // The pages stay allocated (as the other tests' pools): a copy some
         // page table still holds must not name memory reused meanwhile.
+    }
+
+    /// Bytes across two windows of memory outside buffers get a copy of
+    /// their pages, found again for bytes inside it; the windows have theirs.
+    #[test]
+    fn bytes_across_windows_get_their_pages() {
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let memory = vec![0u8; 4 * WINDOW as usize];
+        let edge = (memory.as_ptr() as u64 + WINDOW).next_multiple_of(WINDOW);
+        let page = PAGE as u64;
+        let across = find(edge - 100, 200).expect("a copy");
+        assert_eq!(across.range(), (edge - page, 2 * page));
+        assert!(Arc::ptr_eq(&across, &find(edge - 8, 16).expect("a copy")));
+        for (address, window) in [(edge - 8, edge - WINDOW), (edge, edge)] {
+            assert_eq!(find(address, 8).expect("a copy").range(), (window, WINDOW));
+        }
+        let long = find(edge - ACROSS, 2 * ACROSS).expect("a copy");
+        assert_eq!(long.range(), (edge - WINDOW, 2 * WINDOW));
+        LOOSE.lock().unwrap().retain(|(at, _), _| !(edge - WINDOW..edge + WINDOW).contains(at));
+        changed();
     }
 
     /// A copy with a twin in video memory: shaders get the copy's buffer
