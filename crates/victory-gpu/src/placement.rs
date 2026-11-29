@@ -197,15 +197,6 @@ pub(crate) fn free(resource: ID3D12Resource, p: Placement) {
     }
 }
 
-/// Bytes of heap space free for textures (after freeing what nothing
-/// holds now): the card's memory they take is not in use.
-pub(crate) fn free_bytes() -> u64 {
-    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(h) = heaps.as_mut() else { return 0 };
-    h.reap();
-    h.heaps.iter().flat_map(|h| h.free.values()).sum()
-}
-
 /// Heaps of textures held, and their used and free bytes (after freeing
 /// what nothing holds now), for the statistics line.
 pub(crate) fn stats() -> (usize, u64, u64) {
