@@ -1375,9 +1375,8 @@ impl Host {
                         // next meanwhile (the title's threads write views
                         // while the GPU runs too): less is left to the next
                         // submission's preparation, which the GPU idles in.
-                        if WaitForSingleObject(self.event, 2) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                        while WaitForSingleObject(self.event, 1) == windows::Win32::Foundation::WAIT_TIMEOUT {
                             crate::descriptor::sync_heaps();
-                            WaitForSingleObject(self.event, INFINITE);
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
