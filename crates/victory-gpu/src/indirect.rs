@@ -115,6 +115,12 @@ void main(uint lane : SV_GroupIndex) {
 }
 "#;
 
+/// Whether records are clamped (`VICTORY_CLAMP_INDIRECT`).
+pub(crate) fn clamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || crate::switch::on("VICTORY_CLAMP_INDIRECT"))
+}
+
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -249,7 +255,7 @@ pub(crate) fn done(list: &HostList, arguments: &ID3D12Resource) {
     };
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

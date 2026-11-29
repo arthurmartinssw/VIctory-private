@@ -1355,22 +1355,37 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         let m = marks();
         marked.iter().filter_map(|&n| page_of(&m, n)).collect()
     };
-    for (copy, page) in pages {
-        if withheld
+    let (dropped, mut pages): (Vec<_>, Vec<_>) = pages.into_iter().partition(|(copy, page)| {
+        withheld
             .iter()
-            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
-        {
-            crate::memory::drop_withheld(page, PAGE);
-            continue;
+            .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < page + PAGE && *page < a + n)
+    });
+    for (_, page) in dropped {
+        crate::memory::drop_withheld(page, PAGE);
+    }
+    // Several pages at once (one after another, the world's ~1,400 took 44 ms
+    // a frame), but one page's copies in turn: each merges into what the
+    // title's memory holds.
+    pages.sort_by_key(|&(_, page)| page);
+    let same: Vec<&[(Arc<Shadow>, usize)]> = pages.chunk_by(|a, b| a.1 == b.1).collect();
+    let back = |i: usize| {
+        for (copy, page) in same[i] {
+            let written = copy.copy_back_marked(*page);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::MarkedPages, 1);
+                crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = written;
         }
-        let written = copy.copy_back_marked(page);
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, 1);
-            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = written;
+    };
+    // Fewer cost less than waking the threads (a page is ~30 us).
+    const SEVERAL: usize = 8;
+    if same.len() < SEVERAL {
+        (0..same.len()).for_each(back);
+    } else {
+        crate::texture::in_parallel(same.len(), back);
     }
 }
 

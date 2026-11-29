@@ -826,6 +826,11 @@ pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
+    /// The list's enhanced barriers, where the host has them.
+    enhanced: Option<ID3D12GraphicsCommandList7>,
+    /// A dispatch ran since the last barrier on shader writes: indirect
+    /// arguments it may have written are not ready.
+    dispatched: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1169,6 +1174,22 @@ impl Host {
         })
     }
 
+    /// Whether the host has enhanced barriers.
+    fn enhanced_barriers(&self) -> bool {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: the query writes its own structure of the given size.
+            let has = unsafe {
+                self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
+            }
+            .is_ok()
+                && options.EnhancedBarriersSupported.as_bool();
+            tracing::info!(has, "enhanced barriers");
+            has
+        })
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
@@ -1189,6 +1210,8 @@ impl Host {
             Ok(HostList {
                 allocator,
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
+                enhanced: if self.enhanced_barriers() { list.cast().ok() } else { None },
+                dispatched: false.into(),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -1518,6 +1541,15 @@ impl Host {
             }
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        tracing::debug!(
+            target: "victory_gpu::submission",
+            "submission {}: {} lists, {:.1} ms preparing, {:.1} on the GPU, {:.1} copying back",
+            *submitted,
+            runs.len(),
+            (prepared - started).as_secs_f64() * 1e3,
+            gpu.as_secs_f64() * 1e3,
+            copying.elapsed().as_secs_f64() * 1e3
+        );
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsBack, crate::copystat::page_faults().saturating_sub(faults));
         for list in runs {
@@ -2005,6 +2037,45 @@ impl HostList {
         }
         self.memory_writer.store(uses, Ordering::Relaxed);
         Reset(&self.memory_writer)
+    }
+
+    /// Shader writes before this are done and seen by everything after it,
+    /// indirect arguments too. Buffers here are never transitioned (copies
+    /// of title memory), so where the host has no enhanced barriers, what
+    /// makes them readable as arguments is the driver's shader write barrier.
+    pub(crate) fn shader_writes_done(&self) {
+        self.dispatched.store(false, Ordering::Relaxed);
+        if let Some(l) = &self.enhanced {
+            let all = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+            };
+            // SAFETY: an open list; the barrier lives through the call.
+            unsafe { l.Barrier(&[group]) };
+            return;
+        }
+        // SAFETY: an open list; no resource named.
+        unsafe { self.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+    }
+
+    /// A dispatch was recorded.
+    pub(crate) fn note_dispatch(&self) {
+        self.dispatched.store(true, Ordering::Relaxed);
+    }
+
+    /// Before indirect arguments are read: what dispatches since the last
+    /// barrier wrote.
+    pub(crate) fn arguments_ready(&self) {
+        if self.dispatched.load(Ordering::Relaxed) {
+            self.shader_writes_done();
+        }
     }
 
     /// A copy of ours replaced the compute root signature and pipeline.

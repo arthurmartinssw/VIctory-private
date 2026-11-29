@@ -721,17 +721,24 @@ impl HostHeap {
         let records: Vec<[u32; 3]> =
             (first..last).map(|i| unsafe { (at(i) as *const [u32; 3]).read_unaligned() }).collect();
         let current = views_current(&records);
-        let stale = (first..last)
+        let stale: Vec<u32> = (first..last)
             .zip(records.iter().zip(current))
             .filter(|&(i, (&[_, view, generation], current))| match self.made.get(i as usize).map(|m| m.load(Relaxed)) {
                 Some(m) if current => m != u64::from(generation) << 32 | u64::from(view),
                 Some(m) => m != 0,
                 None => true,
             })
-            .map(|(i, _)| i);
-        for i in stale {
-            self.mirror(i, at(i), false);
-        }
+            .map(|(i, _)| i)
+            .collect();
+        // The title writes its frame's views again (~20,000 slots, ~3 us each):
+        // several runs of them at once.
+        const RUN: usize = 64;
+        let runs: Vec<&[u32]> = stale.chunks(RUN).collect();
+        crate::texture::in_parallel(runs.len(), |r| {
+            for &i in runs[r] {
+                self.mirror(i, at(i), false);
+            }
+        });
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
