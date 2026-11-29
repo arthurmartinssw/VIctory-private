@@ -17,7 +17,7 @@
 //! (`crate::bindless`).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12Resource};
 
@@ -127,8 +127,14 @@ struct Twin {
 /// Within less than 1 GiB, only copies this large get twins.
 const LARGE_TWIN: u64 = 16 << 20;
 
-/// Video memory twins may take: `VICTORY_VRAM_COPIES` in MiB (unset or 0:
-/// none, shaders read every copy across the bus).
+/// Twins by default, in MiB, on cards with at least [`ROOMY`] MB of budget:
+/// the large copies only (8 in Grand Theft Auto VI, 426 MB; the world's GPU
+/// time fell by 14-22 % on an 8 GB card, runs vram-1 and rapido-1).
+const DEFAULT_TWINS: u64 = 450;
+const ROOMY: f64 = 6000.0;
+
+/// Video memory twins may take: `VICTORY_VRAM_COPIES` in MiB (0: none,
+/// shaders read every copy across the bus).
 fn twin_budget() -> u64 {
     #[cfg(test)]
     if FORCE_TWINS.get() {
@@ -139,7 +145,10 @@ fn twin_budget() -> u64 {
         let mib = std::env::var("VICTORY_VRAM_COPIES")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                let roomy = !cfg!(test) && crate::host::video_memory().is_some_and(|[(_, budget), _]| budget >= ROOMY);
+                if roomy { DEFAULT_TWINS } else { 0 }
+            });
         if mib > 0 {
             tracing::info!(mib, "host copies of title memory get twins in video memory");
         }
@@ -1382,10 +1391,10 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
+static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Counts copies made and title buffers released: [`all`] may differ when
@@ -1423,18 +1432,27 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    // Read by every title thread recording draws and by heap syncs; written
+    // only as buffers and copies come and go.
+    let found = {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        map.range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .map(|(k, e)| (*k, e.shadow.clone()))
+    };
+    let key = match found {
+        None => return loose(address, end),
+        Some((_, Some(shadow))) => return Some(shadow),
+        Some((key, None)) => key,
+    };
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    // Released meanwhile: as if never found.
+    let Some(entry) = map.get_mut(&key) else {
         drop(map);
         return loose(address, end);
     };
-    let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -1474,11 +1492,16 @@ const WINDOW: u64 = 4 << 20;
 const ACROSS: u64 = 1 << 20;
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let start = address & !(WINDOW - 1);
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if end <= start + WINDOW
+        && let Some(shadow) = LOOSE.read().unwrap_or_else(|e| e.into_inner()).get(&(start, WINDOW))
+    {
+        return Some(shadow.clone());
+    }
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     if end <= start + WINDOW || end - address > ACROSS {
         return window(&mut map, start, end.next_multiple_of(WINDOW) - start);
     }
@@ -1721,7 +1744,7 @@ impl Arena {
 /// Every host copy of title memory made so far (buffers and windows).
 pub(crate) fn all() -> Vec<Arc<Shadow>> {
     let mut all: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
 }
 
@@ -1734,7 +1757,7 @@ pub(crate) fn near(va: u64) -> String {
         .collect();
     all.extend(
         LOOSE
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|s| (s.gpu, s.start, s.len)),
@@ -1888,7 +1911,7 @@ pub(crate) mod tests {
         }
         let long = find(edge - ACROSS, 2 * ACROSS).expect("a copy");
         assert_eq!(long.range(), (edge - WINDOW, 2 * WINDOW));
-        LOOSE.lock().unwrap().retain(|(at, _), _| !(edge - WINDOW..edge + WINDOW).contains(at));
+        LOOSE.write().unwrap().retain(|(at, _), _| !(edge - WINDOW..edge + WINDOW).contains(at));
         changed();
     }
 
