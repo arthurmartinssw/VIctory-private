@@ -660,8 +660,10 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
+    // Only counted: not worth waiting for the submission that runs (the
+    // title's streaming threads waited here for whole ones, run perfil-1).
     #[cfg(windows)]
-    if held().holds_work(this as usize) {
+    if HELD.try_lock().is_ok_and(|held| held.holds_work(this as usize)) {
         account().mappings += 1;
     }
     #[cfg(not(windows))]

@@ -319,24 +319,34 @@ fn guard_aliases(g: &mut Guards, pairs: &[(usize, usize)]) -> BTreeSet<usize> {
 /// Only the pages of the range that are such memory are tracked; the rest is
 /// never guarded and is copied whole at each use, as memory with no tracker.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, false)
+    track_as(start, len, runtime_pages(start, start + len, views), false)
 }
 
 /// [`track`] for a host buffer copy: what shaders write lands in it, so a
 /// [`retake`] of its memory marks it.
 pub(crate) fn track_copy(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, true)
+    track_as(start, len, runtime_pages(start, start + len, views), true)
 }
 
-fn track_as(start: usize, len: usize, views: bool, copy: bool) -> Option<Tracked> {
-    if len == 0 {
+/// [`track_copy`] of a range inside one tracked as `whole`, which already
+/// says what its memory is: asking `VirtualQuery` for each of the ~300 copies
+/// of single views made a frame was a third of it, under locks every title
+/// thread recording draws waited for (run perfil-1).
+pub(crate) fn track_part(start: usize, len: usize, whole: Option<&Tracked>) -> Option<Tracked> {
+    match whole {
+        None => None,
+        Some(t) if t.untracked.is_empty() && t.start <= start && start + len <= t.end => {
+            track_as(start, len, (start / PAGE..(start + len).div_ceil(PAGE)).collect(), true)
+        }
+        Some(_) => track_copy(start, len, true),
+    }
+}
+
+fn track_as(start: usize, len: usize, pages: Vec<usize>, copy: bool) -> Option<Tracked> {
+    if len == 0 || pages.is_empty() {
         return None;
     }
     let end = start + len;
-    let pages = runtime_pages(start, end, views);
-    if pages.is_empty() {
-        return None;
-    }
     install();
     // The rest of the range, as byte runs.
     let mut untracked: Vec<(usize, usize)> = Vec::new();
@@ -1341,6 +1351,23 @@ pub(crate) mod tests {
         // SAFETY: the second view, guarded for `t`'s page too.
         unsafe { ((b + 4) as *mut u32).write_volatile(7) };
         assert_eq!(t.take(a, a + PAGE), [(a, a + PAGE)]);
+    }
+
+    /// A part of a tracked range is tracked as the whole is, without asking
+    /// what its memory is; past the whole, or in one tracked in part, as a
+    /// range of its own.
+    #[test]
+    fn a_part_is_tracked_as_its_whole() {
+        let p = pool(3);
+        let whole = track_copy(p, 2 * PAGE, true).expect("pool memory is tracked");
+        let part = track_part(p + PAGE - 8, 16, Some(&whole)).expect("tracked");
+        assert!(!part.clean());
+        assert_eq!(part.take(p, p + 2 * PAGE), [(p + PAGE - 8, p + PAGE + 8)]);
+        // SAFETY: bytes of our pool.
+        unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
+        assert!(!part.clean(), "a title write marks it");
+        assert!(track_part(p + 2 * PAGE - 8, 16, Some(&whole)).is_some(), "past the whole");
+        assert!(track_part(p, 16, None).is_none());
     }
 
     /// A retake has every copy of the memory, and of its other mappings,

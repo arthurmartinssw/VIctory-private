@@ -272,6 +272,12 @@ struct Stats {
     committed: u64,
     #[cfg(feature = "diagnostics")]
     missing: std::collections::BTreeMap<String, u64>,
+    /// Of the missed pages some, and some dispatches' root constants and
+    /// views ([`note_roots`]).
+    #[cfg(feature = "diagnostics")]
+    missed: Vec<u64>,
+    #[cfg(feature = "diagnostics")]
+    roots: Vec<String>,
 }
 
 static STATS: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
@@ -289,6 +295,33 @@ pub(crate) fn note_withheld(bytes: u64) {
 /// A draw or dispatch of `pipeline` uses title memory.
 pub(crate) fn note_use(pipeline: &str) {
     stats(|s| *s.uses.entry(pipeline.to_owned()).or_default() += 1);
+}
+
+/// A dispatch of `pipeline`, which uses title memory, recorded with root
+/// `constants` and root views: a few of each a frame, with what the last
+/// view's memory starts with at the first constant (the BVH builder's node
+/// headers: child counts in the top bytes).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_roots(pipeline: &str, constants: [u32; 4], roots: Vec<u64>) {
+    const EACH: usize = 3;
+    if stats(|s| s.roots.iter().filter(|r| r.starts_with(pipeline)).count() >= EACH) {
+        return;
+    }
+    let mut head = [0u8; 256];
+    let head = roots.last().and_then(|&at| {
+        let at = at.checked_add(constants[0].into())? as *const u8;
+        crate::host::read_into(at, &mut head).then(|| {
+            let words = head.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w));
+            let over = words.clone().filter(|w| w >> 24 > 4).count();
+            format!("{:x?}, {over} of 64 top bytes past 4", words.take(6).collect::<Vec<_>>())
+        })
+    });
+    let copies: Vec<String> = roots
+        .iter()
+        .map(|&at| format!("{at:#x} in {:x?}", crate::shadow::find(at, 1).map(|c| c.range())))
+        .collect();
+    let text = format!("{pipeline} constants {constants:x?} roots [{}] head {head:?}", copies.join(", "));
+    stats(|s| s.roots.push(text));
 }
 
 /// A list whose programs are `pipelines` missed.
@@ -399,6 +432,13 @@ pub(crate) fn log_frame() {
         programs.sort_by_key(|&(_, n)| *n);
         let programs: Vec<String> = programs.iter().take(24).map(|(p, n)| format!("{n} {p}")).collect();
         tracing::info!("  missed pages of committed title memory: {}; lists that missed, by program: {}", s.committed, programs.join(", "));
+        static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(8) {
+            tracing::info!("  some of them: {:x?}", s.missed);
+            for r in s.roots.iter().take(150) {
+                tracing::info!("  roots: {r}");
+            }
+        }
     }
 }
 
@@ -559,12 +599,15 @@ impl Shared {
         let out = unsafe { std::slice::from_raw_parts_mut(self.data as *mut u32, TABLE_DWORDS) };
         let (_, blocks, owner) = write_table(&ranges, &slots, self.null, out);
         tracing::debug!(copies = ranges.len(), blocks = blocks.len() - 1, "title memory page table");
-        self.layout = Arc::new(Layout {
+        let layout = Arc::new(Layout {
             bits: named.iter().map(|c| c.dirty_bit()).collect(),
             copies: named,
             blocks,
             owner,
         });
+        // Megabytes and thousands of copies: dropped here, 7 % of the
+        // submitting thread (run perfil-1).
+        crate::host::release_later(Box::new(std::mem::replace(&mut self.layout, layout)));
         self.generation = now;
         stats(|s| s.tables += 1);
     }
@@ -716,8 +759,14 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                         pages += 1;
                         missed.push(at);
                         #[cfg(feature = "diagnostics")]
-                        if crate::texture::committed(at as *const u8, 1 << 16) {
-                            stats(|s| s.committed += 1);
+                        {
+                            let committed = crate::texture::committed(at as *const u8, 1 << 16);
+                            stats(|s| {
+                                s.committed += u64::from(committed);
+                                if committed && s.missed.len() < 24 {
+                                    s.missed.push(at);
+                                }
+                            });
                         }
                     }
                 }

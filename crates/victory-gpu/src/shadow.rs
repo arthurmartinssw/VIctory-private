@@ -611,19 +611,16 @@ impl Shadow {
     /// address), with a twin in video memory where the budget allows.
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Arc<Shadow> {
         let Some((video, twin)) = twin_for(&buffer) else {
-            return Shadow::make(buffer, data, gpu, start, len, None, None);
+            return Shadow::make(buffer, data, gpu, start, len, None, None, None);
         };
         // SAFETY: a live buffer.
         let video_gpu = unsafe { video.GetGPUVirtualAddress() };
-        Shadow::make(video, data, video_gpu, start, len, None, Some(twin))
+        Shadow::make(video, data, video_gpu, start, len, None, Some(twin), None)
     }
 
-    /// [`Shadow::new`] of a copy in a run of a shared buffer (`data` and
-    /// `gpu` are the run's).
-    fn new_at(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64, slice: Option<Slice>) -> Arc<Shadow> {
-        Shadow::make(buffer, data, gpu, start, len, slice, None)
-    }
-
+    /// A copy of `[start, start + len)` in `buffer`, or in the run `slice` of
+    /// it, where `data` and `gpu` are. `within`: the copy holding its memory,
+    /// for a copy of a single view's bytes.
     #[allow(clippy::too_many_arguments)]
     fn make(
         buffer: ID3D12Resource,
@@ -633,8 +630,12 @@ impl Shadow {
         len: u64,
         slice: Option<Slice>,
         twin: Option<Twin>,
+        within: Option<&Shadow>,
     ) -> Arc<Shadow> {
-        let tracked = crate::watch::track_copy(start as usize, len as usize, true);
+        let tracked = match within {
+            Some(w) => crate::watch::track_part(start as usize, len as usize, w.tracked.as_ref()),
+            None => crate::watch::track_copy(start as usize, len as usize, true),
+        };
         let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
         let twinned = twin.is_some();
         let shadow = Arc::new_cyclic(|this| Shadow {
@@ -1556,7 +1557,7 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shad
     }
     #[cfg(feature = "diagnostics")]
     VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    exact(address, len, element).map(|s| (s, true))
+    exact(address, len, element, &shadow).map(|s| (s, true))
 }
 
 /// Asks for, and copies made of, views off their copy's elements, the
@@ -1603,7 +1604,7 @@ pub(crate) fn log_views(frames: f64) {
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(usize, BTreeMap<(u64, u64, u64), std::sync::Weak<Shadow>>)> = Mutex::new((0, BTreeMap::new()));
 
-fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
+fn exact(address: u64, len: u64, element: u64, within: &Shadow) -> Option<Arc<Shadow>> {
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (prune_at, map) = &mut *guard;
     if let Some(shadow) = map.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
@@ -1621,9 +1622,9 @@ fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
         Some((video, video_gpu, mapped)) => {
             let stale = Mutex::new(vec![(0, len as usize)]);
             let twin = Twin { staging: buffer, bytes: 0, mapped, stale };
-            Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin))
+            Shadow::make(video, data, video_gpu, address, len, Some(slice), Some(twin), Some(within))
         }
-        None => Shadow::new_at(buffer, data, gpu, address, len, Some(slice)),
+        None => Shadow::make(buffer, data, gpu, address, len, Some(slice), None, Some(within)),
     };
     map.insert((address, len, element), Arc::downgrade(&shadow));
     #[cfg(feature = "diagnostics")]
@@ -2007,8 +2008,9 @@ pub(crate) mod tests {
         let pages = (CHUNK as usize).div_ceil(PAGE) + 1;
         let p = crate::watch::tests::pool(pages);
         let len = CHUNK + 8;
+        let within = find(p as u64, len).expect("a copy");
         FORCE_TWINS.set(true);
-        let copy = exact(p as u64 + 4, len, 4);
+        let copy = exact(p as u64 + 4, len, 4, &within);
         FORCE_TWINS.set(false);
         let copy = copy.expect("a copy");
         let twin = copy.twin.as_ref().expect("a twin");

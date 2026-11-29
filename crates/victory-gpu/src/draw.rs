@@ -875,6 +875,11 @@ impl State {
                     return false;
                 };
                 crate::memory::note_use(&p.name);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let constants = [0, 1, 2, 3].map(|i| self.user_value(compute, 0, RootType::Constants, i));
+                    crate::memory::note_roots(&p.name, constants, roots.iter().map(|r| r.0).collect());
+                }
                 // What shaders write through a root UAV goes back by its
                 // bytes, as through root views ([`root_view`]).
                 for (address, shadow) in &roots {
