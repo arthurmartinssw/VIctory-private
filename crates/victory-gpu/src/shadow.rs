@@ -1437,7 +1437,7 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn changed() {
+pub(crate) fn changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
@@ -1513,10 +1513,11 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Titles also use memory outside any buffer object as GPU memory (Grand
 /// Theft Auto VI's interface vertices, from its own allocator). Such memory
-/// gets copies of the aligned windows it touches.
+/// gets copies of the aligned windows it touches (of 4 MiB, they took 1 GB
+/// more of the intro's 5.8 GB).
 /// shortcut: copies of windows are never freed; key them to the title's
 /// allocations if memory use grows.
-const WINDOW: u64 = 4 << 20;
+const WINDOW: u64 = 1 << 20;
 
 /// Bytes across two windows that get a copy of their own pages; more get
 /// one of whole windows.
@@ -1548,6 +1549,13 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let start = address & !(PAGE as u64 - 1);
     let len = end.next_multiple_of(PAGE as u64) - start;
     window(&mut map, start, len)
+}
+
+/// A copy of the 64 KiB page at `page` (in no copy yet), for shaders that
+/// find it by address.
+pub(crate) fn page_copy(page: u64) {
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let _ = window(&mut map, page, PAGE as u64);
 }
 
 /// The copy of `[start, start + len)` in `map`, made on first use.

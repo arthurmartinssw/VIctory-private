@@ -456,10 +456,14 @@ pub(crate) fn heap() -> Option<&'static crate::descriptor::host::HostHeap> {
 /// `out` (which must hold at least [`TABLE_DWORDS`] dwords). Returns
 /// `(written_dwords, blocks, owner)` where `owner` holds copy indices or
 /// [`NO_OWNER`]. At most [`CAPACITY`] blocks besides the null one.
+///
+/// `missed`: 256 MiB regions with no copy that shaders used, which get a
+/// block so that their pages are named.
 fn write_table(
     copies: &[(u64, u64)],
     pairs: &[u32],
     null: u32,
+    missed: &[usize],
     out: &mut [u32],
 ) -> (usize, Vec<usize>, Vec<u32>) {
     assert!(out.len() >= TABLE_DWORDS);
@@ -471,6 +475,11 @@ fn write_table(
     let mut blocks = vec![usize::MAX];
     let mut owner = vec![NO_OWNER; BLOCK];
     let mut full = false;
+    for &l1 in missed {
+        level1[l1] = blocks.len() as u32;
+        blocks.push(l1);
+        owner.resize(owner.len() + BLOCK, NO_OWNER);
+    }
     for &k in &order {
         let (start, len) = copies[k];
         let Some(end) = start.checked_add(len) else {
@@ -527,7 +536,7 @@ fn table(
     null: u32,
 ) -> (Vec<u32>, Vec<usize>, Vec<Option<usize>>) {
     let mut dwords = vec![0u32; TABLE_DWORDS];
-    let (len, blocks, owner) = write_table(copies, pairs, null, &mut dwords);
+    let (len, blocks, owner) = write_table(copies, pairs, null, &[], &mut dwords);
     dwords.truncate(len);
     let owner = owner
         .into_iter()
@@ -597,7 +606,8 @@ impl Shared {
         // SAFETY: `self.data` is the persistent mapping of `self.table`, with room
         // for `TABLE_DWORDS` dwords; no submission runs.
         let out = unsafe { std::slice::from_raw_parts_mut(self.data as *mut u32, TABLE_DWORDS) };
-        let (_, blocks, owner) = write_table(&ranges, &slots, self.null, out);
+        let regions: Vec<usize> = MISSED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        let (_, blocks, owner) = write_table(&ranges, &slots, self.null, &regions, out);
         tracing::debug!(copies = ranges.len(), blocks = blocks.len() - 1, "title memory page table");
         let layout = Arc::new(Layout {
             bits: named.iter().map(|c| c.dirty_bit()).collect(),
@@ -610,6 +620,36 @@ impl Shared {
         crate::host::release_later(Box::new(std::mem::replace(&mut self.layout, layout)));
         self.generation = now;
         stats(|s| s.tables += 1);
+    }
+}
+
+/// The 256 MiB regions with no copy (their level-1 index) that shaders used.
+static MISSED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// After a submission whose shaders missed the title memory pages `pages` and
+/// the regions `regions`: what of it is mapped has a copy from the next one
+/// on, so that what they read is right then, and what they write goes back.
+fn copy_missed(regions: &[usize], pages: &[u64]) {
+    /// Pages a submission looks at (a query each), and regions in all.
+    const PAGES: usize = 32;
+    const REGIONS: usize = 64;
+    /// Of the GPU's system memory budget.
+    const FULL: f64 = 0.93;
+    if regions.is_empty() && pages.is_empty() || crate::host::video_memory().is_some_and(|[_, (used, budget)]| used > FULL * budget) {
+        return;
+    }
+    let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    for &l1 in regions {
+        if missed.len() < REGIONS && missed.insert(l1) {
+            crate::shadow::changed();
+        }
+    }
+    drop(missed);
+    // Many pages missed are shaders gone astray, not memory they need.
+    for &page in pages.iter().take(PAGES) {
+        if pages.len() <= 4 * PAGES && crate::texture::committed(page as *const u8, 1 << 16) {
+            crate::shadow::page_copy(page);
+        }
     }
 }
 
@@ -735,6 +775,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         let marks =
             unsafe { std::slice::from_raw_parts_mut(pooled.data() as *mut u32, BITMAP_WORDS) };
         let (mut pages, mut regions, mut missed) = (0, 0, Vec::new());
+        let (mut unknown, mut nowhere) = (Vec::new(), Vec::new());
         let mut writes = Vec::new();
         for (w, mark) in marks.iter_mut().enumerate() {
             if *mark == 0 {
@@ -748,6 +789,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                 // Block 0's bits are 256 MiB regions with no block.
                 let Some(&l1) = blocks.get(block).filter(|_| block != 0) else {
                     regions += 1;
+                    unknown.push(entry);
                     missed.push((entry as u64) << 28);
                     continue;
                 };
@@ -757,6 +799,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                     Some(&k) if k != NO_OWNER => writes.push((k as usize, at)),
                     _ => {
                         pages += 1;
+                        nowhere.push(at);
                         missed.push(at);
                         #[cfg(feature = "diagnostics")]
                         {
@@ -772,6 +815,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                 }
             }
         }
+        copy_missed(&unknown, &nowhere);
         // What shaders computed from memory with no copy (read as zeros) is
         // not the console's: it does not go into title memory, where it broke
         // the title's own data (garbage pointers in title threads, run c1),
@@ -812,6 +856,18 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A region shaders missed has a block, whose pages are still nobody's;
+    /// a copy made in it later takes its own.
+    #[test]
+    fn missed_regions_have_blocks() {
+        let mut out = vec![0; TABLE_DWORDS];
+        let (_, blocks, owner) = write_table(&[(0x7000_0000, 0x2_0000)], &[8], 4, &[5, 7], &mut out);
+        assert_eq!(blocks[1..], [5, 7]);
+        assert_eq!((out[5], out[7], out[6]), (1, 2, 0));
+        assert!(owner[BLOCK..2 * BLOCK].iter().all(|&o| o == NO_OWNER));
+        assert_eq!(owner[2 * BLOCK..2 * BLOCK + 3], [0, 0, NO_OWNER]);
+    }
 
     /// Writes of lists using title memory are held back from a frame with a
     /// miss through the next one, then go back again.
