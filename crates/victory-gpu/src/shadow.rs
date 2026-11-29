@@ -2038,7 +2038,10 @@ pub(crate) mod tests {
         let pages = (CHUNK as usize).div_ceil(PAGE) + 1;
         let p = crate::watch::tests::pool(pages);
         let len = CHUNK + 8;
+        // A buffer's copy: the windows found without one are never freed.
+        register(p, p as u64, (pages * PAGE) as u64);
         let within = find(p as u64, len).expect("a copy");
+        unregister(p, p as u64);
         FORCE_TWINS.set(true);
         let copy = exact(p as u64 + 4, len, 4, &within);
         FORCE_TWINS.set(false);
