@@ -238,10 +238,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
     }
 }
 
-/// `SetThreadGroupAffinity` succeeds and pins nothing: the title places its
-/// threads for the console's cores (Grand Theft Auto VI each of its own), and
-/// on a host with others, threads that must run at once shared a core while
-/// others idled. The previous affinity is the host's, as before the call.
+/// `SetThreadGroupAffinity` succeeds and leaves the thread where the host
+/// puts it: the title's masks are groups of the console's cores (0xff, 0x1f00,
+/// 0x3fff in Grand Theft Auto VI), which a host with fewer refuses or which
+/// keep threads from its others. The previous affinity is the host's.
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
     affinity: *const GroupAffinity,
