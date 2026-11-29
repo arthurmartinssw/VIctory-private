@@ -372,6 +372,15 @@ extern "system" fn stand_in_proc(
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
+        // The mouse turns the camera: no pointer in the title's picture.
+        wm::WM_SETCURSOR
+            if lparam as u32 & 0xFFFF == wm::HTCLIENT
+                && super::gameinput::MOUSE_CAPTURED.load(Ordering::Relaxed) =>
+        {
+            // SAFETY: a plain call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
         DESTROY_STAND_IN => {
             // SAFETY: our window, on its thread.
             unsafe { wm::DestroyWindow(hwnd) };

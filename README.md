@@ -164,17 +164,21 @@ limits them. This scales the displayed image; it does not change the
 console render resolution or the swap-chain buffers. With the variable
 unset, window sizing is unchanged.
 
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
+Input: XInput pads. The keyboard and mouse drive the first one too, or a pad
+of their own with none connected, while the title's window has focus:
 
 | Keys | Pad |
 |------|-----|
 | W A S D / I J K L | left / right stick |
+| mouse (captured by a click in the window, F9 lets go) | right stick |
+| right / left / middle mouse button | left / right trigger, right stick click |
 | arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
+| Enter or left Shift, Backspace or R, X or space, Y or F | A, B, X, Y |
 | Q / E, Z / C | shoulders, triggers |
-| F / H | stick clicks |
-| Esc, Tab | Menu, View |
+| left Ctrl or G / H | stick clicks |
+| Esc, Tab or V | Menu, View |
+
+`VICTORY_MOUSE=<factor>` makes the mouse faster (2) or slower (0.5).
 
 ## Commands
 
