@@ -726,7 +726,7 @@ pub(crate) fn texture_widest_free() -> u64 {
 pub(crate) fn memory() -> [u64; 2] {
     [
         (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
+        lock(&STAGING).blocks.iter().flatten().count() as u64 * (BLOCK >> 20),
     ]
 }
 
@@ -842,6 +842,18 @@ impl Drop for StagingPiece {
     }
 }
 
+/// The most of it, in MB, that textures not asked for yet may make it grow to
+/// (`VICTORY_STAGING_MB`): 384 on a small host, where entering the world took
+/// 18 blocks, 1.2 GB of the 7.4 the card may share (census on an RX 7600 with
+/// 16 GB of RAM, 2026-11-29); those textures wait a pass.
+fn staging_most_mb() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let set = std::env::var("VICTORY_STAGING_MB").ok().and_then(|v| v.trim().parse().ok());
+        crate::residency::scaled_default(set, 384, u64::MAX)
+    })
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
@@ -856,6 +868,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
         if speculative && !crate::residency::allow_staging_growth(false) {
+            return BlockGrowth::Deferred;
+        }
+        if speculative && (lock(&STAGING).blocks.iter().flatten().count() as u64 * (BLOCK >> 20)) >= staging_most_mb() {
             return BlockGrowth::Deferred;
         }
         let made = host.upload_buffer(BLOCK).map(|(buffer, data)| {

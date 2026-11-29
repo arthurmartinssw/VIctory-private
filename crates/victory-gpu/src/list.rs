@@ -422,7 +422,8 @@ fn pools() -> bool {
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_LIST_LAZY")
+            .map_or_else(crate::residency::small_host_ram, |v| v == "1");
         if on {
             tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
         }
@@ -443,7 +444,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _, _)) => Some(list),
+        Some(Idle(list, _, _)) => {
+            list.reopen();
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -476,8 +480,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes.
+        host.reset_closed();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {

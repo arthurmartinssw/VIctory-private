@@ -1388,6 +1388,7 @@ fn create() -> anyhow::Result<Host> {
         let device = device
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
+        crate::alloc_census::install(&device);
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -1821,10 +1822,13 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    /// Its command allocator and when it was made ([`now_ms`]): with
+    /// Its command allocator, shared with others ([`shelf`]); none between a
+    /// reset that left it closed and [`HostList::reopen`]. With
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    allocator: Mutex<Option<shelf::Lease>>,
+    /// Reset and left closed ([`HostList::reset_closed`]).
+    shelved: std::sync::atomic::AtomicBool,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1857,7 +1861,7 @@ pub(crate) struct HostList {
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
-    prelude: Mutex<Option<(Prelude, u64)>>,
+    prelude: Mutex<Option<(StatePrelude, u64)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1931,6 +1935,10 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// A host list's prelude: a closed list, and while its submission runs its
+/// hold on an allocator ([`shelf`]).
+type StatePrelude = (Option<shelf::Lease>, ID3D12GraphicsCommandList);
+
 /// Preludes no list holds. Each host list kept its own from its first
 /// submission that needed one until the list went: 1,140 alive in a
 /// 25-minute run (leak3), beside 1,526 lists, each pair of an allocator and
@@ -1939,7 +1947,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// one then and gives it back at its reset; the lists in the air hold
 /// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
 /// (Each with when its allocator was made, for [`allocator_trim`].)
-static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+static PRELUDES: Mutex<Vec<(StatePrelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
@@ -2041,38 +2049,6 @@ pub(crate) fn allocator_trim() -> Option<u64> {
 /// ([`allocator_trim`]).
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
-/// new one if it is old enough, and the old one is retired. Whether it was
-/// (the new one needs no reset). To be called only where the allocator's
-/// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
-    let Some(secs) = allocator_trim() else {
-        return false;
-    };
-    let now = now_ms();
-    if now.saturating_sub(*made) < secs * 1000 {
-        return false;
-    }
-    let Some(host) = host() else {
-        return false;
-    };
-    // SAFETY: plain object creation.
-    let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
-    match fresh {
-        Ok(fresh) => {
-            retire(std::mem::replace(allocator, fresh));
-            *made = now;
-            count.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        Err(_) => {
-            // No new one now: the old one serves on, and is asked again later.
-            *made = now;
-            false
-        }
-    }
-}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -6338,6 +6314,7 @@ fn recycled(
     Some((buffer, data))
 }
 mod send;
+pub(crate) mod shelf;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -6728,21 +6705,40 @@ impl Host {
         }
     }
 
+    /// A closed list for a host list's prelude.
+    fn make_state_prelude(&self) -> Option<StatePrelude> {
+        // SAFETY: plain object creation.
+        let made: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
+            self.device
+                .cast::<ID3D12Device4>()
+                .and_then(|d| d.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE))
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(list) => {
+                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
+                Some((None, list))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let lease = shelf::Lease::take(self)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
+                lease.allocator(),
                 None,
             )?;
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
-                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
+                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_state_prelude().map(|p| (p, now_ms()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -6770,7 +6766,8 @@ impl Host {
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new(Some(lease)),
+                shelved: false.into(),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -9829,6 +9826,14 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.lease_closed();
+    }
+
+    /// The list is closed: its allocator serves others too.
+    fn lease_closed(&self) {
+        if let Some(lease) = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            lease.closed();
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -9901,6 +9906,7 @@ impl HostList {
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
         let _ = unsafe { self.list.Close() };
+        self.lease_closed();
         false
     }
 
@@ -9926,9 +9932,11 @@ impl HostList {
         if !prelude_pool() {
             return;
         }
-        let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(mut prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        // It has run: its allocator with the others'.
+        prelude.0.0 = None;
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() < PRELUDES_KEPT {
             kept.push(prelude);
@@ -9961,6 +9969,16 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.reset_to(true);
+    }
+
+    /// The same, left closed where lists share allocators (an open one has its
+    /// to itself): [`HostList::reopen`] opens it.
+    pub(crate) fn reset_closed(&self) {
+        self.reset_to(shelf::share() == 1);
+    }
+
+    fn reset_to(&self, open: bool) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -10040,21 +10058,17 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
-            // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs; memory stack by
-            // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-                fail(format_args!("{}", reset_error("allocator", &e)));
+            // The list is not executing: its hold on its allocator goes.
+            let mut lease = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut old) = lease.take() {
+                old.closed();
             }
-            // SAFETY: the list is not executing and its allocator is ready.
-            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
-                fail(format_args!("{}", reset_error("list", &e)));
+            if !open {
+                self.meter.store(u32::MAX, Ordering::Relaxed);
+                self.shelved.store(true, Ordering::Release);
+                return;
             }
+            *lease = Some(self.open_list());
         }
         // The list is open and empty. One left open was begun when it was reset
         // before (the commands of that reset are still in it); any other has
@@ -10065,6 +10079,29 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The list, closed, open with an allocator.
+    fn open_list(&self) -> shelf::Lease {
+        let lease = match host().map(shelf::Lease::take) {
+            Some(Ok(lease)) => lease,
+            Some(Err(e)) => fail(format_args!("{}", reset_error("allocator", &e))),
+            None => fail(format_args!("no host for a host list")),
+        };
+        // SAFETY: a list that is closed, and an allocator nobody records with.
+        if let Err(e) = unsafe { self.list.Reset(lease.allocator(), None) } {
+            fail(format_args!("{}", reset_error("list", &e)));
+        }
+        lease
+    }
+
+    /// A list that [`HostList::reset_closed`] left closed is opened.
+    pub(crate) fn reopen(&self) {
+        if self.shelved.swap(false, Ordering::AcqRel) {
+            *self.allocator.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.open_list());
+            self.meter
+                .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -10606,21 +10643,23 @@ impl HostList {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+            *held = kept.or_else(|| host().and_then(|h| h.make_state_prelude()).map(|p| (p, now_ms())));
         }
-        let Some(((allocator, list), made)) = held.as_mut() else {
+        let Some(((held_lease, list), _)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
+        // The prelude is not executing (every submission is waited for).
+        *held_lease = None;
+        let lease = match host().map(shelf::Lease::take) {
+            Some(Ok(lease)) => held_lease.insert(lease),
+            Some(Err(e)) => fail(format_args!("{}", reset_error("allocator", &e))),
+            None => fail(format_args!("no host for a state prelude")),
+        };
+        let (allocator, list) = (lease.allocator().clone(), &*list);
+        // SAFETY: as above; the textures are live.
         let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
+            Ok(()).and_then(|()| {
+                list.Reset(&allocator, None)?;
                 if !aliasing.is_empty() {
                     crate::barstat::rb(list, &aliasing);
                 }
@@ -10650,6 +10689,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        lease.closed();
         list.cast().ok()
     }
 

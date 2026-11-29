@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+mod alloc_census;
+#[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
