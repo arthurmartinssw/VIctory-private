@@ -9956,6 +9956,11 @@ impl HostList {
         if self.left_open[0].load(Ordering::Acquire) != 0 {
             FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
             self.close();
+        } else if self.shelved.load(Ordering::Acquire) {
+            // Closed over its last recording, whose memory is others' now: it
+            // runs empty.
+            self.reopen();
+            self.close();
         }
     }
 
@@ -10041,10 +10046,10 @@ impl HostList {
         self.reset_to(true);
     }
 
-    /// The same, left closed where lists share allocators (an open one has its
-    /// to itself): [`HostList::reopen`] opens it.
+    /// The same, left closed and without an allocator (an open list has its to
+    /// itself): [`HostList::reopen`] opens it.
     pub(crate) fn reset_closed(&self) {
-        self.reset_to(shelf::share() == 1);
+        self.reset_to(false);
     }
 
     fn reset_to(&self, open: bool) {
@@ -10137,6 +10142,7 @@ impl HostList {
                 self.shelved.store(true, Ordering::Release);
                 return;
             }
+            self.shelved.store(false, Ordering::Release);
             *lease = Some(self.open_list());
         }
         // The list is open and empty. One left open was begun when it was reset

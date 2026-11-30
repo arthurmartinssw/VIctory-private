@@ -423,7 +423,7 @@ fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_LIST_LAZY")
-            .map_or_else(crate::residency::small_host_ram, |v| v == "1");
+            .is_some_and(|v| v == "1");
         if on {
             tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
         }
@@ -435,21 +435,45 @@ fn lazy() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes, _)) = &taken {
-            idle.1 -= bytes;
-        }
-        taken
-    };
-    match idle {
-        Some(Idle(list, _, _)) => {
+    match idle_list() {
+        Some(list) => {
             list.reopen();
             Some(list)
         }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// A host list for one of the title's lists until its next reset opens it:
+/// closed. Opened here (`VICTORY_SPARE_OPEN=1`), 204 of them cost the
+/// submitting thread 22 ms a frame (11.7 fps against 14.6, RX 7600), and that
+/// reset closes and opens every one again; but none of 17 starts so ended in
+/// the opening with the device hung on a page fault, and about 4 in 10 do
+/// without it. What it keeps apart is not known: the time alone may.
+#[cfg(windows)]
+fn spare_list() -> Option<crate::host::HostList> {
+    static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OPEN.get_or_init(|| std::env::var_os("VICTORY_SPARE_OPEN").is_some_and(|v| v == "1")) {
+        let fresh = fresh_list()?;
+        // (The title's next call on its list is a reset, which finds it so or
+        // wants it closed.)
+        fresh.leave_open();
+        return Some(fresh);
+    }
+    idle_list().or_else(|| {
+        let list = crate::host::host().and_then(|h| h.new_list().ok())?;
+        list.close();
+        Some(list)
+    })
+}
+
+/// A host list that has run ([`recycle`]).
+#[cfg(windows)]
+fn idle_list() -> Option<crate::host::HostList> {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, bytes, _) = idle.0.pop()?;
+    idle.1 -= bytes;
+    Some(list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -616,13 +640,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(spare) = spare_list() else {
                 continue;
             };
-            // A new host list is open; the title's next call on its list is a
-            // reset, which finds it so (or wants it closed).
-            fresh.leave_open();
-            Some(fresh)
+            Some(spare)
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -695,13 +716,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(spare) = spare_list() else {
                 continue;
             };
-            // A new host list is open; the title's next call on its list is a
-            // reset, which finds it so (or wants it closed).
-            fresh.leave_open();
-            Some(fresh)
+            Some(spare)
         };
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -965,10 +983,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // Left without a host list at its submission (`lazy`): it takes one
         // now, as a submission would have left it.
         if list.host.is_none()
-            && let Some(fresh) = fresh_list()
+            && let Some(spare) = spare_list()
         {
-            fresh.leave_open();
-            list.host = Some(fresh);
+            list.host = Some(spare);
         }
     }
     #[cfg(windows)]
