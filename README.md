@@ -242,6 +242,7 @@ Cada avanço entra aqui e atualiza as seções acima.
 
 | Data | Avanço | Cela |
 |---|---|---|
+| 30/11/2026 | Código do VIx-dev vira o principal do repositório; créditos e guia para colaborar | igual |
 | 30/11/2026 | Projeto passa a se chamar VIx-dev; README próprio; `scripts/play-vix.ps1` | igual |
 | 30/11/2026 | Modo estável (0 travas em 17) e modo rápido com 22 ms a menos por quadro | 11–12 / 14–15 fps |
 | 29/11/2026 | Painel de consumo, mouse e teclas, 88.560 de 88.561 pipelines preparados | 14–17 fps |
