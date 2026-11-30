@@ -99,7 +99,7 @@ page:
 certutil -hashfile victory.exe SHA256
 ```
 
-You can also build it yourself from the source (see the [README](../README.md)).
+You can also build it yourself from the source (see the [README](README-victory-nvidia.md)).
 
 ## Controls
 

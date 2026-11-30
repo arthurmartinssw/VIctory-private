@@ -66,7 +66,7 @@ If the screen stays black after three minutes, try these checks one at a time.
    ```
 
 If the problem persists, include the play log from a run of at least three
-minutes when reporting it. See the [README](../README.md) for where to find
+minutes when reporting it. See the [README](README-victory-nvidia.md) for where to find
 the logs and what to include.
 
 ## Switches

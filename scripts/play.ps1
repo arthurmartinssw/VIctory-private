@@ -1,4 +1,4 @@
-# Starts the title with the settings this fork is played with (README.md, "How to run it").
+# Starts the title with the settings this fork is played with (docs/README-victory-nvidia.md, "How to run it").
 # It runs as the Series S, at 1280x720.
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
@@ -35,7 +35,7 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
+if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (docs/README-victory-nvidia.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are, and which card, stay: the launcher's KEPT,
 # apps\victory\src\play.rs. Without VICTORY_HOME here the files went to %LOCALAPPDATA%, #751.)

@@ -1,6 +1,6 @@
 > This is the README of fxceless/victory-fork as this fork had it, kept for its
 > description of upstream, the commands and the debugging switches. What it says of
-> speed and state is of that fork and another PC; this fork: [README](../README.md).
+> speed and state is of that fork and another PC; this fork: [README](README-victory-nvidia.md).
 
 # VIctory fork (work in progress)
 
