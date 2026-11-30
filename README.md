@@ -60,27 +60,27 @@ Every number in this README was measured on this machine.
 
 **Series S** profile, a 1280 × 720 scene upscaled to the screen, ray tracing off.
 
-| Section | Stable mode (default) | Fast mode (`-Fast`) |
+| Section | Default | `-Fast` (540p + FSR) |
 |---|---|---|
 | Menus and start screens | 45 to 60 fps or more | 45 to 60 fps or more |
-| Opening cutscene | 2 to 10 fps | 4 to 14 fps |
-| Cell (prologue), standing at the window | 11 to 12 fps | **14 to 15 fps** |
-| Prison, walking | not measured on its own | 11 to 17 fps |
-| Open world | **not tested** | **not tested** |
-| Device hang in the opening | **0 of 17** runs | about 4 in 10 |
+| Opening cutscene | 4 to 14 fps | 4 to 14 fps |
+| Cell (prologue), standing at the window | **14 to 16 fps** | **15 to 17 fps** |
+| Prison, walking (before the memory changes of 2026-11-30) | 11 to 17 fps | not measured |
+| Bank robbery and open world | **not tested** | **not tested** |
+| Device hang in the opening | **0 of 9** runs | **0 of 9** runs |
 
-Resource use in the cell, fast mode: 6.9 GB of VRAM (Windows grants about 6.6), 4.5 GB of
-memory shared with the card (the limit is 7.4), 14 of 16 GB of system RAM, CPU at about 80%,
-GPU at about 75 to 85%. In stable mode the shared memory stays at about 4.9 GB.
+Resource use in the cell: 6.5 to 6.7 GB of VRAM (Windows grants about 6.7), 4.6 to 4.7 GB of
+memory shared with the card (the limit is 7.4; up to 6.9 right after cuts), 15 of 16 GB of
+system RAM, CPU at about 80%, GPU at about 80 to 90%.
 
 For comparison, the first code used on this PC ran at 1 to 2 fps in the opening and 4.3 fps
 in the cell.
 
 | Works | Has problems | Does not work yet |
 |---|---|---|
-| Boot, menus, video with sound | Missing textures (grey skin, black walls) | Ray tracing |
+| Boot, menus, video with sound | Textures and faces arriving late or wrong after cuts | Ray tracing |
 | Opening cutscene | Device hang in the opening (worked around) | Frame generation (the base only has it with DLSS) |
-| Prologue: cell and prison, with the character under control | Memory spike when skipping cutscenes | |
+| Prologue: cell and prison, with the character under control | Memory spikes when skipping cutscenes | |
 | Mouse, keyboard and controller | Low-detail models right after cuts | |
 | On-screen resource usage | | |
 
@@ -129,10 +129,14 @@ powershell -ExecutionPolicy Bypass -File scripts\play-vix.ps1 -Game 'D:\dump\gam
 
 | Option | What it does |
 |---|---|
-| (none) | stable mode, mouse and keyboard |
-| `-Fast` | about 3 fps more, but the card may hang in the opening |
+| (none) | mouse and keyboard, 1280 × 720 scene |
+| `-Fast` | 960 × 540 scene upscaled by AMD's FSR: 1 to 2 fps more, a softer picture |
 | `-Controller` | controller only |
 | `-Build` | builds first |
+
+`-Fast` needs AMD's `amd_fidelityfx_upscaler_dx12.dll` (FidelityFX SDK, not included), in
+`target/release/fidelityfx` or in the folder `VICTORY_FIDELITYFX_DIR` names. Without it the
+game runs as by default.
 
 Do not move `victory.exe` after preparing: according to the base, the driver keeps its
 pipelines by the program's path.
@@ -171,36 +175,40 @@ always after 2 min 15 s.
 
 | Configuration | Runs | Hung |
 |---|---|---|
-| Stable mode (`VICTORY_SPARE_OPEN=1` and its earlier version) | 17 | **0** |
-| Without it, in several configurations | 31 | **13** |
-| With texture eviction (`VICTORY_SAMPLED_EVICT=1`) | 7 | 4, and 1 ran out of memory |
+| Default: upload buffers in blocks (`VICTORY_BUFFER_POOL=upload`), texture eviction on | 18 | **0** |
+| All CPU buffers in blocks (`VICTORY_BUFFER_POOL=1`), with and without eviction | 18 | **0** |
+| Former stable mode (`VICTORY_SPARE_OPEN=1` and its earlier version), about 20% slower | 17 | **0** |
+| None of these, in several configurations | 31 | 13 |
+| Texture eviction alone (`VICTORY_SAMPLED_EVICT=1`) | 7 | 4, and 1 ran out of memory |
 
-Stable mode runs slower, so some of its 17 runs may have reached an earlier point than the
-others. Four or five clean runs prove nothing here: at the measured rate several fixes
-looked good by luck. Use at least 8.
+Half of the 18 runs of the default used `-Fast`; one more, of 10 minutes in the cell with
+`-Fast`, held 16 fps with its memory use flat. Four or five clean runs prove nothing here:
+at the measured rate several fixes looked good by luck. Use at least 8. The runs reach the
+prologue's cell and no further.
 
 ## Known issues
 
-1. **The card hangs in the opening** (`0x887A0006`), between about 1 min 25 s and
-   2 min 15 s, mostly when cutscenes are skipped. The card reads memory that was already
-   freed, nearly always the command lists' scratch memory. The exact cause is **not known**;
-   it depends on the timing between submission and execution. Stable mode avoids it in the
-   tests. Already ruled out, each with the hang reproduced: 4 KiB textures, freeing memory
-   later, slack at the end of blocks, indirect draws without batching, allocators that are
-   not shared, and turning off `JOIN_PARTS`, `RELAY_COPY`, `PRELUDE_UPLOADS`,
-   `UPLOAD_AHEAD`, `WIDE_BACK` and `JOIN_COPIES`.
-2. **Missing textures**: grey skin, white arms, black walls. These are not wrong shaders but
-   textures that did not fit in 8 GB. Evicting the unused ones fixes the picture (the card
-   stays within its limit), but hung in 4 of 7 runs, so it is off. It has yet to be tested
-   with stable mode.
-3. **Memory spike when skipping a cutscene**: the card's memory went past its limit (7.9 GB,
-   with the shared memory going from 2.7 to 7.0 GB in 5 s) and Windows reset the card
-   (`0x887A0007`). Seen once, while recording with OBS. Not fixed.
+1. **The card reads freed memory** (`0x887A0006`): in the opening and, in play, right before
+   the bank robbery. It hung the card in about 4 of 10 starts, nearly always on the command
+   lists' scratch memory. It happened only on PCs with less than 24 GB of RAM, where the base
+   gives every buffer an allocation of its own and unmaps it as soon as it is freed. With
+   upload buffers cut from blocks, as on bigger PCs, the memory stays mapped and the card no
+   longer hangs. **What reads it is still not known**, so a wrong read may still show as a
+   flicker. Ruled out, each with the hang reproduced: 4 KiB textures, freeing memory later,
+   slack at the end of blocks, indirect draws without batching, allocators that are not
+   shared, and turning off `JOIN_PARTS`, `RELAY_COPY`, `PRELUDE_UPLOADS`, `UPLOAD_AHEAD`,
+   `WIDE_BACK` and `JOIN_COPIES`.
+2. **Textures and faces arriving late or wrong after cuts**: in some shots of the opening a
+   face or a shirt shows the wrong pattern for a moment. Textures that never fit in 8 GB
+   (grey skin, black walls) are much rarer now that unused ones leave the card.
+3. **Memory spikes when skipping a cutscene**: the card's memory went past its limit (8.1 GB)
+   and Windows reset the card (`0x887A0007`), twice. Eviction keeps the card within its
+   limit in the tests, but the place where it happened has not been played again.
 4. **Lighting differs from the console**: ray tracing is off and a simple stand-in is used.
 5. **The CPU is at its limit**: the card waits about 25% of the time. In the opening the CPU
    is what limits the frame rate.
-6. **540p with FSR** (`VICTORY_PC_FSR=1` and `VICTORY_DLSS_MODE=performance`): the picture
-   is right, but the gain in frame rate has not been measured. Needs AMD's DLL.
+6. **540p with FSR** gains only 1 to 2 fps in the cell, as the CPU limits the rest, and some
+   distant textures arrive later.
 
 ## On other machines
 
@@ -211,7 +219,7 @@ try first. The switches are environment variables; the values used here are in
 | Your machine | What to change in `vix-env.ps1` |
 |---|---|
 | AMD with 12 GB of VRAM or more | `TEXTURE_ROOM_PERCENT` at 80 to 90; `POOL_SMALL` and `LEVELS_ON_DEMAND` at `0` |
-| 32 GB of RAM or more | remove `WINDOW_KB`, `WINDOW_TAILS`, `SUBMIT_DEPTH` and `STAGING_MB` |
+| 24 GB of RAM or more | remove `BUFFER_POOL`, `WINDOW_KB`, `WINDOW_TAILS`, `SUBMIT_DEPTH` and `STAGING_MB` |
 | NVIDIA RTX | start from the [base's README](docs/README-victory-nvidia.md): it was made for these cards and has DLSS |
 | More than one card | `$env:VICTORY_ADAPTER = 'RX 7600'` (part of the name) before starting |
 | Less than 8 GB of VRAM | `TEXTURE_ROOM_PERCENT` at 50, and expect missing textures |
@@ -219,7 +227,7 @@ try first. The switches are environment variables; the values used here are in
 | Symptom | Likely cause | Try |
 |---|---|---|
 | Closes when entering the world with `0x8007000E` | shared memory exhausted (half of the RAM) | a 32 GB page file; close the browser and the recorder; a smaller `WINDOW_KB` (`128`) |
-| `0x887A0006` in the opening | issue 1 | use stable mode (without `-Fast`) and start again |
+| `0x887A0006` | issue 1 | check that `BUFFER_POOL` is set; else `VICTORY_SPARE_OPEN=1` (slower), and please report it with the log |
 | `0x887A0007`, or the frame rate suddenly falling to 3 or 4 | VRAM past its limit (see the on-screen usage) | a lower `TEXTURE_ROOM_PERCENT` (`58`); close programs that use the card |
 | Grey skin, black walls | no room for textures | close programs that use VRAM; if the on-screen usage shows VRAM to spare, a higher `TEXTURE_ROOM_PERCENT` |
 | Heavy stutter in every new place | pipelines not made yet | `-Prepare` again, with the game closed |
@@ -244,8 +252,9 @@ On top of VIctory-NVIDIA:
   entering the world.
 - **Texture upload memory** is limited on PCs with little RAM.
 - **Detection of textures in use** fixed: at low frame rates it took every one for unused.
-- **The title's waiting lists** stay closed: 22 ms a frame less on the submitting thread
-  (stable mode gives this up).
+- **The title's waiting lists** stay closed: 22 ms a frame less on the submitting thread.
+- **Upload buffers in blocks** on PCs with little RAM (`VICTORY_BUFFER_POOL=upload`), without
+  the 1.6 GB more that doing it for every buffer takes: no more hangs in the tests.
 - **On-screen usage** of FPS, CPU, GPU, VRAM and RAM.
 - **Keys** laid out as on PC, and quick taps that are not lost at low frame rates.
 - **AMD's FSR** at any scale on the Series S profile as well.
@@ -276,9 +285,9 @@ On top of VIctory-NVIDIA:
 5. Never submit anything from the game, not even screenshots: that is
    [rule number one](docs/asset-policy.md).
 
-**Where help is needed most:** the cause of the hang in the opening
-([issue 1](#known-issues)), texture eviction with stable mode (issue 2), measuring 540p with
-FSR (issue 6), and testing on other AMD cards and in the open world.
+**Where help is needed most:** what reads freed memory ([issue 1](#known-issues)), wrong
+textures after cuts (issue 2), CPU time (issue 5), and testing past the prologue, in the open
+world and on other AMD cards.
 
 ## Progress log
 
@@ -286,6 +295,7 @@ Every step forward is added here and updates the sections above.
 
 | Date | Progress | Cell |
 |---|---|---|
+| 2026-11-30 | Upload buffers in blocks and texture eviction: 0 hangs in 18 runs at full speed, VRAM within its limit; 540p + FSR measured | 14–16 / 15–17 fps |
 | 2026-11-30 | VIx-dev's code becomes the repository's default; credits and contribution guide; README in English | unchanged |
 | 2026-11-30 | The project is renamed VIx-dev; its own README; `scripts/play-vix.ps1` | unchanged |
 | 2026-11-30 | Stable mode (0 hangs in 17 runs) and fast mode with 22 ms less per frame | 11–12 / 14–15 fps |

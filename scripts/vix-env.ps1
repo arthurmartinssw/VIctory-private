@@ -10,7 +10,9 @@ $env:VICTORY_FRAME_INTERVAL_MS = '0'; $env:VICTORY_TITLE_FPS = '59'
 $env:VICTORY_LEVELS_ON_DEMAND = 'auto'
 $env:VICTORY_TEXTURE_ROOM_PERCENT = '64'        # what else the card holds comes after the textures
 $env:VICTORY_POOL_SMALL = '1'                   # small textures at 4 KiB: hundreds of MB less on the card
+$env:VICTORY_SAMPLED_EVICT = '1'                # textures no shader reads leave the card, others come in
 # 16 GB of RAM (the memory shared with the card is half of it)
+$env:VICTORY_BUFFER_POOL = 'upload'             # off by default under 24 GB: the card hangs in the opening without it
 $env:VICTORY_WINDOW_KB = '256'; $env:VICTORY_WINDOW_TAILS = '1'
 $env:VICTORY_COMMIT_FLOOR_MB = '2048'; $env:VICTORY_MEMORY_FLOOR_MB = '256'
 $env:VICTORY_SUBMIT_DEPTH = '8'; $env:VICTORY_STAGING_MB = '192'

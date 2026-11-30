@@ -2,7 +2,7 @@
 #   play-vix.ps1 -Game 'D:\dump\game_scarlett_master.exe' -Data 'D:\vix-data'
 #     -Build     builds victory.exe first
 #     -Prepare   translates the shaders and makes the known pipelines, and plays nothing (once per build or driver)
-#     -Fast      more frames, but the card hangs in the opening now and then (README.md, "Known issues")
+#     -Fast      a 960x540 scene upscaled by AMD's FSR (amd_fidelityfx_upscaler_dx12.dll, in VICTORY_FIDELITYFX_DIR)
 #     -Controller a controller alone
 param([Parameter(Mandatory)][string]$Game, [Parameter(Mandatory)][string]$Data, [switch]$Build, [switch]$Prepare, [switch]$Fast, [switch]$Controller)
 $ErrorActionPreference = 'Stop'
@@ -32,7 +32,7 @@ if ($Prepare) {
     & $exe warm --jobs 1    # AMD's compiler ends processes when more than one makes pipelines
     exit $LASTEXITCODE
 }
-if (-not $Fast) { $env:VICTORY_SPARE_OPEN = '1' }
+if ($Fast) { $env:VICTORY_PC_FSR = '1'; $env:VICTORY_DLSS_MODE = 'performance' }
 if (-not $Controller) { $env:VICTORY_MNK = '1' }
 $env:VICTORY_D3D12_DRED = 'faults'   # a hang of the card says in the log what it read
 $env:VICTORY_LOG_FILE = Join-Path $Data 'play.log'

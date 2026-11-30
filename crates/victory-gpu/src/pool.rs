@@ -1292,6 +1292,15 @@ pub(crate) fn buffers_on() -> bool {
     })
 }
 
+/// Whether only upload buffers are (`VICTORY_BUFFER_POOL=upload`). On 16 GB of
+/// RAM the shared ones, host copies of title memory of many sizes, left the
+/// blocks full of holes: 6.2 GB of memory shared with the card in the cell
+/// against 4.5, and 7.3 of 7.4 at most.
+fn uploads_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "upload"))
+}
+
 /// The largest buffer [`cpu_buffer`] cuts from a block; larger ones are
 /// allocations of their own.
 const BUFFER_MOST: u64 = 4 << 20;
@@ -1326,7 +1335,7 @@ pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 /// `None`: not pooled (switched off, or larger than [`BUFFER_MOST`]) or the
 /// host refused; the caller makes an allocation of its own then.
 pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if !buffers_on() {
+    if !buffers_on() || (kind == CpuBuffer::Shared && uploads_only()) {
         return None;
     }
     const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
