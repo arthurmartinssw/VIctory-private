@@ -1,104 +1,105 @@
 # VIx-dev
 
-**VIx-dev é um port baseado no VIctory, nas versões para NVIDIA e AMD**, ajustado para
-placas AMD e PCs modestos (8 GB de VRAM, 16 GB de RAM). Ele roda no Windows, sem emular
-a CPU, o executável de Xbox Series do GTA VI a partir do dump do **seu próprio** jogo.
+**VIx-dev is a port based on VIctory, in its NVIDIA and AMD versions**, tuned for AMD cards
+and modest PCs (8 GB of VRAM, 16 GB of RAM). It runs the Xbox Series executable of GTA VI
+natively on Windows, without emulating the CPU, from a dump of **your own** copy of the game.
 
-> O projeto é experimental: ainda **não** é jogável com conforto. O que funciona, o que
-> falha e os números medidos estão abaixo. Última atualização: **30/11/2026**.
+> This project is experimental: it is **not** comfortably playable yet. What works, what
+> fails and the numbers measured are below. Last updated: **2026-11-30**.
 
-## Créditos: em que o VIx-dev se baseia
+## Credits: what VIx-dev is based on
 
-Quase todo o código deste repositório foi escrito por outras pessoas. O VIx-dev só existe
-por causa delas; o que este port acrescenta está em
-[O que este port mudou](#o-que-este-port-mudou).
+Almost all of the code in this repository was written by other people. VIx-dev exists only
+because of them; what this port adds is listed under
+[What this port changes](#what-this-port-changes).
 
-| Projeto | Papel aqui |
+| Project | Role here |
 |---|---|
-| **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** | **o projeto original**, de onde tudo parte |
-| **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** | **a base direta** deste código (a partir de `41adb551`) |
-| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | versão afinada em AMD, sobre a qual a VIctory-NVIDIA foi construída |
-| avatarmanz/VIctory-7900XTX e Belobug/VIctory-Belobug-AMD | versões AMD cujo código está na base (não encontrei os repositórios em 30/11/2026) |
-| [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | despejo de texturas e economia de memória |
-| fxceless, [BlueCatsz](https://github.com/BlueCatsz/VIctory), TaynanGT, ItsMK1 e muitos outros | partes da base; o histórico do git e os comentários do código dizem o quê |
-| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) | consultado como referência; nenhum código veio de lá |
+| **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** | **the original project**, where everything starts |
+| **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** | **the direct base** of this code (from `41adb551` on) |
+| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | the version tuned on AMD that VIctory-NVIDIA was built on |
+| avatarmanz/VIctory-7900XTX and Belobug/VIctory-Belobug-AMD | AMD versions whose code is in the base (their repositories could not be found on 2026-11-30) |
+| [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | texture eviction and memory savings |
+| fxceless, [BlueCatsz](https://github.com/BlueCatsz/VIctory), TaynanGT, ItsMK1 and many others | parts of the base; the git history and the comments in the code say which |
+| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) | consulted as a reference; no code came from it |
 
-O histórico de commits dos autores foi mantido. A licença é a [GPL-3.0](LICENSE), a mesma
-do VIctory e da VIctory-NVIDIA. Quem redistribuir precisa manter a licença e os créditos.
+The authors' commit history is kept. The license is [GPL-3.0](LICENSE), the same as that of
+VIctory and VIctory-NVIDIA. Anyone who redistributes this must keep the license and the credits.
 
-O nome do projeto mudou, mas o programa continua se chamando `victory.exe`, e as opções,
-`VICTORY_*`. O README da base está em
+The project has a new name, but the program is still called `victory.exe` and its switches
+`VICTORY_*`. The base's README is in
 [docs/README-victory-nvidia.md](docs/README-victory-nvidia.md).
 
-**Este repositório não contém nada do jogo**: nem executável, nem texturas, nem shaders,
-nem capturas de tela ([regra](docs/asset-policy.md)). Não peça nem envie esses arquivos.
-O projeto não tem relação com a Rockstar Games, a Take-Two, a Microsoft, a AMD ou a NVIDIA.
+**This repository contains nothing from the game**: no executable, textures, shaders or
+screenshots ([policy](docs/asset-policy.md)). Please neither ask for nor send such files.
+The project is not affiliated with Rockstar Games, Take-Two, Microsoft, AMD or NVIDIA.
 
-**Conteúdo:** [Meu PC](#meu-pc) · [Como está rodando](#como-está-rodando) ·
-[Como rodar](#como-rodar) · [Testes](#testes) · [Falhas conhecidas](#falhas-conhecidas) ·
-[Em outras máquinas](#em-outras-máquinas) · [O que este port mudou](#o-que-este-port-mudou) ·
-[Para colaborar](#para-colaborar) · [Registro de avanços](#registro-de-avanços)
+**Contents:** [Test machine](#test-machine) · [Current state](#current-state) ·
+[How to run](#how-to-run) · [Tests](#tests) · [Known issues](#known-issues) ·
+[On other machines](#on-other-machines) · [What this port changes](#what-this-port-changes) ·
+[Contributing](#contributing) · [Progress log](#progress-log)
 
 ---
 
-## Meu PC
+## Test machine
 
-Todos os números deste README foram medidos nesta máquina.
+Every number in this README was measured on this machine.
 
-| Peça | Modelo |
+| Part | Model |
 |---|---|
-| Processador | AMD Ryzen 5 5600GT (6 núcleos, 12 threads) |
-| Placa de vídeo | AMD Radeon RX 7600, 8 GB, em PCIe 3.0 x8 (limite do processador) |
-| Driver de vídeo | 32.0.32029.2010 |
-| Memória | 16 GB DDR4-3200 (2 × 8 GB A-DATA) |
-| Placa-mãe | Gigabyte B550M AORUS ELITE |
-| Armazenamento | SSD NVMe Kingston NV3 1 TB |
-| Monitor | 1920 × 1080, 144 Hz |
-| Sistema | Windows 11 Pro, compilação 26300, arquivo de paginação de 32 GB |
+| CPU | AMD Ryzen 5 5600GT (6 cores, 12 threads) |
+| GPU | AMD Radeon RX 7600, 8 GB, on PCIe 3.0 x8 (limited by the CPU) |
+| GPU driver | 32.0.32029.2010 |
+| Memory | 16 GB DDR4-3200 (2 × 8 GB A-DATA) |
+| Motherboard | Gigabyte B550M AORUS ELITE |
+| Storage | Kingston NV3 1 TB NVMe SSD |
+| Display | 1920 × 1080, 144 Hz |
+| System | Windows 11 Pro, build 26300, 32 GB page file |
 
-## Como está rodando
+## Current state
 
-Perfil **Series S**, cena a 1280 × 720 ampliada para a tela, ray tracing desligado.
+**Series S** profile, a 1280 × 720 scene upscaled to the screen, ray tracing off.
 
-| Trecho | Modo estável (padrão) | Modo rápido (`-Rapido`) |
+| Section | Stable mode (default) | Fast mode (`-Fast`) |
 |---|---|---|
-| Menus e telas iniciais | 45 a 60 fps ou mais | 45 a 60 fps ou mais |
-| Cutscene de abertura | 2 a 10 fps | 4 a 14 fps |
-| Cela (prólogo), parado na janela | 11 a 12 fps | **14 a 15 fps** |
-| Prisão, andando | não medido à parte | 11 a 17 fps |
-| Mundo aberto | **não testado** | **não testado** |
-| Trava na abertura | **0 de 17** partidas | cerca de 4 em 10 |
+| Menus and start screens | 45 to 60 fps or more | 45 to 60 fps or more |
+| Opening cutscene | 2 to 10 fps | 4 to 14 fps |
+| Cell (prologue), standing at the window | 11 to 12 fps | **14 to 15 fps** |
+| Prison, walking | not measured on its own | 11 to 17 fps |
+| Open world | **not tested** | **not tested** |
+| Device hang in the opening | **0 of 17** runs | about 4 in 10 |
 
-Consumo na cela, no modo rápido: VRAM 6,9 GB (o Windows oferece ~6,6), memória
-compartilhada com a placa 4,5 GB (limite de 7,4), RAM do PC 14 de 16 GB, CPU ~80%,
-GPU ~75 a 85%. No modo estável a memória compartilhada fica em ~4,9 GB.
+Resource use in the cell, fast mode: 6.9 GB of VRAM (Windows grants about 6.6), 4.5 GB of
+memory shared with the card (the limit is 7.4), 14 of 16 GB of system RAM, CPU at about 80%,
+GPU at about 75 to 85%. In stable mode the shared memory stays at about 4.9 GB.
 
-Para comparar: o primeiro código que usei neste PC fazia ~1 a 2 fps na abertura e
-4,3 fps na cela.
+For comparison, the first code used on this PC ran at 1 to 2 fps in the opening and 4.3 fps
+in the cell.
 
-| Funciona | Com problemas | Não funciona ainda |
+| Works | Has problems | Does not work yet |
 |---|---|---|
-| Início, menus, vídeo com som | Texturas faltando (pele cinza, paredes pretas) | Ray tracing |
-| Cutscene de abertura | Trava da placa na abertura (contornada) | Frame generation (a base só a tem com DLSS) |
-| Prólogo: cela e prisão, com controle do personagem | Queda de memória ao pular cutscenes | |
-| Mouse, teclado e controle | Modelos em baixa definição logo após cortes | |
-| Painel de consumo na tela | | |
+| Boot, menus, video with sound | Missing textures (grey skin, black walls) | Ray tracing |
+| Opening cutscene | Device hang in the opening (worked around) | Frame generation (the base only has it with DLSS) |
+| Prologue: cell and prison, with the character under control | Memory spike when skipping cutscenes | |
+| Mouse, keyboard and controller | Low-detail models right after cuts | |
+| On-screen resource usage | | |
 
-## Como rodar
+## How to run
 
-### Você precisa de
+### Requirements
 
-- Windows 11 (no Windows 10, veja o [README da base](docs/README-victory-nvidia.md)).
-- Uma placa com DirectX 12 e shader model 6.6. Os ajustes daqui foram feitos para 8 GB de VRAM.
-- 16 GB de RAM **e arquivo de paginação**: no meu PC, 32 GB. Sem ele o jogo fecha ao carregar o mundo.
-- SSD, com ~20 GB livres fora o jogo. O driver da AMD guarda ~7 GB de shaders em
-  `%LOCALAPPDATA%\AMD\DxcCache`, no disco C.
-- O dump do **seu** jogo, versão Xbox Series 1.0.2.1, com `game_scarlett_master.exe`.
-- [Rust](https://rustup.rs) e as
+- Windows 11 (for Windows 10, see the [base's README](docs/README-victory-nvidia.md)).
+- A DirectX 12 card with shader model 6.6. The settings here are made for 8 GB of VRAM.
+- 16 GB of RAM **and a page file**: 32 GB on the test machine. Without it the game closes
+  while loading the world.
+- An SSD with about 20 GB free besides the game. AMD's driver keeps about 7 GB of shaders in
+  `%LOCALAPPDATA%\AMD\DxcCache`, on drive C.
+- A dump of **your own** game, Xbox Series version 1.0.2.1, with `game_scarlett_master.exe`.
+- [Rust](https://rustup.rs) and the
   [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-  com "Desenvolvimento para desktop com C++".
+  with "Desktop development with C++".
 
-### 1. Baixar e compilar
+### 1. Download and build
 
 ```powershell
 git clone https://github.com/arthurmartinssw/VIx-dev
@@ -106,184 +107,188 @@ cd VIx-dev
 cargo build --release --locked -p victory
 ```
 
-### 2. Preparar shaders e pipelines (uma vez por versão ou driver)
+### 2. Prepare shaders and pipelines (once per build or driver)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-vix.ps1 -Game 'D:\dump\game_scarlett_master.exe' -Data 'D:\vix-data' -Preparar
+powershell -ExecutionPolicy Bypass -File scripts\play-vix.ps1 -Game 'D:\dump\game_scarlett_master.exe' -Data 'D:\vix-data' -Prepare
 ```
 
-Troque `D:\dump` pela pasta do seu jogo e `D:\vix-data` por uma pasta **fora** do
-repositório (shaders, saves e logs ficam nela).
+Replace `D:\dump` with your game's folder and `D:\vix-data` with a folder **outside** the
+repository (shaders, saves and logs are kept there).
 
-Faça **duas vezes**: a primeira traduz os shaders. Depois abra o jogo (passo 3), deixe
-carregar até o mundo e feche: é aí que ele informa os pipelines que usa. A segunda
-preparação os compila; aqui foram 88.560. Parou no meio? Rode de novo: ele continua.
+Do this **twice**: the first time translates the shaders. Then start the game (step 3), let
+it load into the world and close it, which is when it reports the pipelines it uses. The
+second time compiles them; here there were 88,560. If it stops halfway, run it again: it
+goes on from there.
 
-### 3. Jogar
+### 3. Play
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\play-vix.ps1 -Game 'D:\dump\game_scarlett_master.exe' -Data 'D:\vix-data'
 ```
 
-| Opção | O que faz |
+| Option | What it does |
 |---|---|
-| (nenhuma) | modo estável, mouse e teclado |
-| `-Rapido` | ~3 fps a mais, mas a placa pode travar na abertura |
-| `-Controle` | só controle |
-| `-Build` | recompila antes |
+| (none) | stable mode, mouse and keyboard |
+| `-Fast` | about 3 fps more, but the card may hang in the opening |
+| `-Controller` | controller only |
+| `-Build` | builds first |
 
-Não mova o `victory.exe` depois de preparar: segundo a base, o driver guarda os
-pipelines pelo caminho do programa.
+Do not move `victory.exe` after preparing: according to the base, the driver keeps its
+pipelines by the program's path.
 
-### Teclas
+### Controls
 
-| Tecla | Botão | | Tecla | Botão |
+| Key | Button | | Key | Button |
 |---|---|---|---|---|
-| W A S D | andar | | Mouse | câmera |
-| Shift, Enter | A | | Botão direito / esquerdo | LT (mirar) / RT (atirar) |
-| R, Backspace | B | | Botão do meio, H | clique do analógico direito |
-| Espaço, X | X | | Ctrl, G | clique do analógico esquerdo |
+| W A S D | move | | Mouse | camera |
+| Shift, Enter | A | | Right / left button | LT (aim) / RT (fire) |
+| R, Backspace | B | | Middle button, H | right stick click |
+| Space, X | X | | Ctrl, G | left stick click |
 | F, Y | Y | | Q / E | LB / RB |
 | Esc | Menu | | Tab, V | View |
-| Setas | direcional | | F9 | solta ou prende o mouse |
-| F1 | ajustes | | `[` e `]` | velocidade do mouse |
+| Arrow keys | D-pad | | F9 | release or capture the mouse |
+| F1 | settings | | `[` and `]` | mouse speed |
 
-### Painel
+### On-screen usage
 
-No canto superior esquerdo: `FPS 14.2  CPU 80%  GPU 85%  VRAM 6.9/6.6  RAM 14.0/16`.
-A VRAM é a usada pelo jogo e a que o Windows oferece a ele; passar do limite derruba o
-fps. Desligue pelo F1.
+In the upper left corner: `FPS 14.2  CPU 80%  GPU 85%  VRAM 6.9/6.6  RAM 14.0/16`.
+VRAM is what the game uses and what Windows grants it; going past the limit lowers the frame
+rate. Turn it off in F1.
 
-## Testes
+## Tests
 
-Testes automáticos (`cargo test`), em 30/11/2026:
+Automated tests (`cargo test`), 2026-11-30:
 
-| Módulo | Resultado |
+| Module | Result |
 |---|---|
-| `victory-gpu` (em uma thread) | 924 passam, 1 falha (`every_switch_of_the_translator_is_in_the_key`, que já falha na base) |
-| Demais módulos (`victory-hle`, `victory-core`, `victory-game`, `victory`) | nenhuma falha, na noite de 29/11 |
-| `cargo xtask policy` | acusa 1 arquivo, `heap_sites/frame_users.rs`, que vem da base e não foi alterado |
+| `victory-gpu` (on one thread) | 924 pass, 1 fails (`every_switch_of_the_translator_is_in_the_key`, which already fails in the base) |
+| Other modules (`victory-hle`, `victory-core`, `victory-game`, `victory`) | no failures, on the evening of 2026-11-29 |
+| `cargo xtask policy` | reports 1 file, `heap_sites/frame_users.rs`, which comes from the base and was not changed |
 
-Partidas automáticas: o jogo abre, pula as cutscenes com Enter e fecha sozinho, quase
-sempre após 2min15.
+Automated runs: the game starts, skips the cutscenes with Enter and closes by itself, almost
+always after 2 min 15 s.
 
-| Configuração | Partidas | Travaram |
+| Configuration | Runs | Hung |
 |---|---|---|
-| Modo estável (`VICTORY_SPARE_OPEN=1` e a versão anterior dele) | 17 | **0** |
-| Sem ele, em várias configurações | 31 | **13** |
-| Com despejo de texturas (`VICTORY_SAMPLED_EVICT=1`) | 7 | 4, e 1 ficou sem memória |
+| Stable mode (`VICTORY_SPARE_OPEN=1` and its earlier version) | 17 | **0** |
+| Without it, in several configurations | 31 | **13** |
+| With texture eviction (`VICTORY_SAMPLED_EVICT=1`) | 7 | 4, and 1 ran out of memory |
 
-O modo estável anda mais devagar, então parte das 17 partidas pode ter chegado a um ponto
-anterior ao das outras. Nele, 4 ou 5 partidas limpas não provam nada: com a taxa medida,
-várias correções pareceram boas por sorte. Use pelo menos 8.
+Stable mode runs slower, so some of its 17 runs may have reached an earlier point than the
+others. Four or five clean runs prove nothing here: at the measured rate several fixes
+looked good by luck. Use at least 8.
 
-## Falhas conhecidas
+## Known issues
 
-1. **A placa trava na abertura** (`0x887A0006`), entre ~1min25 e 2min15, sobretudo ao pular
-   cutscenes. A placa lê memória já liberada, quase sempre a memória temporária das listas.
-   A causa exata **não é conhecida**; depende do tempo entre o envio e a execução. O modo
-   estável a evita nos testes. Já descartados, cada um com a trava repetida: texturas de
-   4 KiB, liberar memória mais tarde, folga no fim dos blocos, desenho indireto sem lote,
-   alocadores sem compartilhamento, e desligar `JOIN_PARTS`, `RELAY_COPY`,
-   `PRELUDE_UPLOADS`, `UPLOAD_AHEAD`, `WIDE_BACK` e `JOIN_COPIES`.
-2. **Texturas faltando**: pele cinza, braços brancos, paredes pretas. Não são shaders
-   errados, e sim texturas que não couberam nos 8 GB. O despejo das não usadas resolve a
-   imagem (a placa fica dentro do limite), mas travou em 4 de 7 partidas; por isso está
-   desligado. Falta testá-lo com o modo estável.
-3. **Estouro ao pular cutscene**: a memória da placa passou do limite (7,9 GB, e a
-   compartilhada foi de 2,7 a 7,0 GB em 5 s) e o Windows reiniciou a placa (`0x887A0007`).
-   Ocorreu uma vez, gravando com o OBS. Não corrigido.
-4. **Luz diferente do console**: o ray tracing está desligado e há um substituto simples.
-5. **Processador no limite**: a placa espera ~25% do tempo. Na abertura, quem limita é a CPU.
-6. **540p com FSR** (`VICTORY_PC_FSR=1` e `VICTORY_DLSS_MODE=performance`): a imagem sai
-   correta, mas o ganho de fps ainda não foi medido. Precisa da DLL da AMD.
+1. **The card hangs in the opening** (`0x887A0006`), between about 1 min 25 s and
+   2 min 15 s, mostly when cutscenes are skipped. The card reads memory that was already
+   freed, nearly always the command lists' scratch memory. The exact cause is **not known**;
+   it depends on the timing between submission and execution. Stable mode avoids it in the
+   tests. Already ruled out, each with the hang reproduced: 4 KiB textures, freeing memory
+   later, slack at the end of blocks, indirect draws without batching, allocators that are
+   not shared, and turning off `JOIN_PARTS`, `RELAY_COPY`, `PRELUDE_UPLOADS`,
+   `UPLOAD_AHEAD`, `WIDE_BACK` and `JOIN_COPIES`.
+2. **Missing textures**: grey skin, white arms, black walls. These are not wrong shaders but
+   textures that did not fit in 8 GB. Evicting the unused ones fixes the picture (the card
+   stays within its limit), but hung in 4 of 7 runs, so it is off. It has yet to be tested
+   with stable mode.
+3. **Memory spike when skipping a cutscene**: the card's memory went past its limit (7.9 GB,
+   with the shared memory going from 2.7 to 7.0 GB in 5 s) and Windows reset the card
+   (`0x887A0007`). Seen once, while recording with OBS. Not fixed.
+4. **Lighting differs from the console**: ray tracing is off and a simple stand-in is used.
+5. **The CPU is at its limit**: the card waits about 25% of the time. In the opening the CPU
+   is what limits the frame rate.
+6. **540p with FSR** (`VICTORY_PC_FSR=1` and `VICTORY_DLSS_MODE=performance`): the picture
+   is right, but the gain in frame rate has not been measured. Needs AMD's DLL.
 
-## Em outras máquinas
+## On other machines
 
-Nada disto foi testado fora do [meu PC](#meu-pc): são os caminhos que eu tentaria. As
-opções são variáveis de ambiente; os valores daqui estão em
-[scripts/vix-env.ps1](scripts/vix-env.ps1), comentados por motivo.
+None of this was tested outside the [test machine](#test-machine): these are the things to
+try first. The switches are environment variables; the values used here are in
+[scripts/vix-env.ps1](scripts/vix-env.ps1), with the reason for each.
 
-| Sua máquina | O que mudar em `vix-env.ps1` |
+| Your machine | What to change in `vix-env.ps1` |
 |---|---|
-| AMD com 12 GB de VRAM ou mais | `TEXTURE_ROOM_PERCENT` em 80 a 90; `POOL_SMALL` e `LEVELS_ON_DEMAND` em `0` |
-| 32 GB de RAM ou mais | tire `WINDOW_KB`, `WINDOW_TAILS`, `SUBMIT_DEPTH` e `STAGING_MB` |
-| NVIDIA RTX | comece pelo [README da base](docs/README-victory-nvidia.md): ela foi feita para essas placas e tem DLSS |
-| Mais de uma placa | `$env:VICTORY_ADAPTER = 'RX 7600'` (parte do nome) antes de abrir |
-| Menos de 8 GB de VRAM | `TEXTURE_ROOM_PERCENT` em 50, e espere texturas faltando |
+| AMD with 12 GB of VRAM or more | `TEXTURE_ROOM_PERCENT` at 80 to 90; `POOL_SMALL` and `LEVELS_ON_DEMAND` at `0` |
+| 32 GB of RAM or more | remove `WINDOW_KB`, `WINDOW_TAILS`, `SUBMIT_DEPTH` and `STAGING_MB` |
+| NVIDIA RTX | start from the [base's README](docs/README-victory-nvidia.md): it was made for these cards and has DLSS |
+| More than one card | `$env:VICTORY_ADAPTER = 'RX 7600'` (part of the name) before starting |
+| Less than 8 GB of VRAM | `TEXTURE_ROOM_PERCENT` at 50, and expect missing textures |
 
-| Sintoma | Provável causa | Tente |
+| Symptom | Likely cause | Try |
 |---|---|---|
-| Fecha ao entrar no mundo com `0x8007000E` | memória compartilhada esgotada (metade da RAM) | arquivo de paginação de 32 GB; feche navegador e gravador; `WINDOW_KB` menor (`128`) |
-| `0x887A0006` na abertura | falha 1 | use o modo estável (sem `-Rapido`) e abra de novo |
-| `0x887A0007`, ou fps caindo para 3 a 4 de repente | VRAM acima do limite (veja o painel) | `TEXTURE_ROOM_PERCENT` menor (`58`); feche programas que usam a placa |
-| Pele cinza, paredes pretas | texturas sem espaço | feche programas que usam VRAM; se sobra VRAM no painel, `TEXTURE_ROOM_PERCENT` maior |
-| Engasgos fortes a cada lugar novo | pipelines ainda não feitos | `-Preparar` de novo, com o jogo fechado |
-| `-Preparar` mostra `0xc0000005` | o compilador da AMD quebra com mais de um processo | deixe `--jobs 1`, como está no script; repita com `VICTORY_WARM_BAD=0` |
-| Mouse não vira a câmera | aberto com `-Controle`, ou cursor solto | abra sem `-Controle`; clique na janela; F9 |
-| Disco C enchendo | cache do driver | libere espaço; ele passa de 7 GB |
-| Tela preta no Windows 10 | DirectX sem shader model 6.6 | `victory.exe get-d3d12` ([README da base](docs/README-victory-nvidia.md)) |
+| Closes when entering the world with `0x8007000E` | shared memory exhausted (half of the RAM) | a 32 GB page file; close the browser and the recorder; a smaller `WINDOW_KB` (`128`) |
+| `0x887A0006` in the opening | issue 1 | use stable mode (without `-Fast`) and start again |
+| `0x887A0007`, or the frame rate suddenly falling to 3 or 4 | VRAM past its limit (see the on-screen usage) | a lower `TEXTURE_ROOM_PERCENT` (`58`); close programs that use the card |
+| Grey skin, black walls | no room for textures | close programs that use VRAM; if the on-screen usage shows VRAM to spare, a higher `TEXTURE_ROOM_PERCENT` |
+| Heavy stutter in every new place | pipelines not made yet | `-Prepare` again, with the game closed |
+| `-Prepare` shows `0xc0000005` | AMD's compiler crashes with more than one process | keep `--jobs 1`, as in the script; repeat with `VICTORY_WARM_BAD=0` |
+| The mouse does not move the camera | started with `-Controller`, or the cursor is released | start without `-Controller`; click the window; F9 |
+| Drive C filling up | the driver's cache | free some space; it grows past 7 GB |
+| Black screen on Windows 10 | DirectX without shader model 6.6 | `victory.exe get-d3d12` ([base's README](docs/README-victory-nvidia.md)) |
 
-Mais respostas: [docs/troubleshooting.md](docs/troubleshooting.md) e
+More answers: [docs/troubleshooting.md](docs/troubleshooting.md) and
 [docs/windows-memory.md](docs/windows-memory.md).
 
-**Para relatar um problema**, envie o `play.log` da pasta de `-Data`, suas peças, a versão
-do Windows e do driver, e em que cena aconteceu. O log pode conter caminhos do seu PC:
-confira antes. Não envie arquivos do jogo.
+**To report a problem**, send the `play.log` from the `-Data` folder, your hardware, the
+Windows and driver versions, and the scene where it happened. The log may contain paths of
+your PC: check it first. Do not send game files.
 
-## O que este port mudou
+## What this port changes
 
-Sobre a base VIctory-NVIDIA:
+On top of VIctory-NVIDIA:
 
-- **Memória compartilhada**: alocadores de comandos só enquanto uma lista os usa, e
-  compartilhados em PCs de até 24 GB de RAM. Antes ocupavam 1,1 a 1,6 GB e o jogo fechava
-  ao entrar no mundo.
-- **Áreas de envio de texturas** limitadas em PCs com pouca RAM.
-- **Detector de texturas em uso** corrigido: em fps baixo achava que nenhuma era usada.
-- **Listas do jogo** à espera ficam fechadas: 22 ms por quadro a menos na thread que envia
-  (o modo estável abre mão disso).
-- **Painel** de FPS, CPU, GPU, VRAM e RAM.
-- **Teclas** no padrão de PC, e toques rápidos que não se perdem com fps baixo.
-- **FSR da AMD** em qualquer escala também no perfil Series S.
-- **Diagnóstico**: endereço lido e listas paradas quando a placa trava, em toda compilação,
-  e um censo de memória da placa (`VICTORY_ALLOC_CENSUS=1`).
+- **Shared memory**: command allocators are held only while a list uses them, and shared on
+  PCs with less than 24 GB of RAM. Before, they took 1.1 to 1.6 GB and the game closed when
+  entering the world.
+- **Texture upload memory** is limited on PCs with little RAM.
+- **Detection of textures in use** fixed: at low frame rates it took every one for unused.
+- **The title's waiting lists** stay closed: 22 ms a frame less on the submitting thread
+  (stable mode gives this up).
+- **On-screen usage** of FPS, CPU, GPU, VRAM and RAM.
+- **Keys** laid out as on PC, and quick taps that are not lost at low frame rates.
+- **AMD's FSR** at any scale on the Series S profile as well.
+- **Diagnostics**: the address read and the stopped lists when the card hangs, in every
+  build, and a census of the card's memory (`VICTORY_ALLOC_CENSUS=1`).
 
-## Para colaborar
+## Contributing
 
-| Branch | O que tem |
+| Branch | What it holds |
 |---|---|
-| **`shared-memory-16gb`** | o código do VIx-dev (o principal): parta daqui |
-| `windows10-agility-sdk` | o código anterior deste port, sobre o VIctory original; parado |
-| `main` | o VIctory original, sem mudanças nossas; só referência |
+| **`shared-memory-16gb`** | VIx-dev's code (the default): start here |
+| `windows10-agility-sdk` | this port's earlier code, on the original VIctory; inactive |
+| `main` | the original VIctory, without our changes; for reference only |
 
-1. Compile e prepare como em [Como rodar](#como-rodar) e leia o [AGENTS.md](AGENTS.md), que
-   explica a organização do código.
-2. Trabalhe em um branch seu e abra um pull request para `shared-memory-16gb`.
-3. Antes de enviar:
+1. Build and prepare as in [How to run](#how-to-run), and read [AGENTS.md](AGENTS.md), which
+   explains how the code is organised.
+2. Work on a branch of your own and open a pull request to `shared-memory-16gb`.
+3. Before submitting:
 
    ```powershell
    cargo test -p victory-gpu --lib --locked -- --test-threads=1
    ```
 
-   O esperado é 1 falha, a que está em [Testes](#testes). Para os outros módulos:
-   `cargo test --locked -p victory-hle` (e `victory-core`, `victory-game`, `victory`).
-4. Mudou desempenho ou estabilidade? Diga a máquina, a cena, quantas partidas e o antes e
-   depois, e atualize este README (seções e registro de avanços).
-5. Nunca envie nada do jogo, nem capturas: é a [regra número um](docs/asset-policy.md).
+   One failure is expected, the one under [Tests](#tests). For the other modules:
+   `cargo test --locked -p victory-hle` (and `victory-core`, `victory-game`, `victory`).
+4. Changed performance or stability? State the machine, the scene, how many runs, and the
+   before and after, and update this README (its sections and the progress log).
+5. Never submit anything from the game, not even screenshots: that is
+   [rule number one](docs/asset-policy.md).
 
-**Onde mais preciso de ajuda:** a causa da trava na abertura
-([falha 1](#falhas-conhecidas)), o despejo de texturas com o modo estável (falha 2), medir
-o 540p com FSR (falha 6) e testar em outras placas AMD e no mundo aberto.
+**Where help is needed most:** the cause of the hang in the opening
+([issue 1](#known-issues)), texture eviction with stable mode (issue 2), measuring 540p with
+FSR (issue 6), and testing on other AMD cards and in the open world.
 
-## Registro de avanços
+## Progress log
 
-Cada avanço entra aqui e atualiza as seções acima.
+Every step forward is added here and updates the sections above.
 
-| Data | Avanço | Cela |
+| Date | Progress | Cell |
 |---|---|---|
-| 30/11/2026 | Código do VIx-dev vira o principal do repositório; créditos e guia para colaborar | igual |
-| 30/11/2026 | Projeto passa a se chamar VIx-dev; README próprio; `scripts/play-vix.ps1` | igual |
-| 30/11/2026 | Modo estável (0 travas em 17) e modo rápido com 22 ms a menos por quadro | 11–12 / 14–15 fps |
-| 29/11/2026 | Painel de consumo, mouse e teclas, 88.560 de 88.561 pipelines preparados | 14–17 fps |
-| 29/11/2026 | Base nova (VIctory-NVIDIA) com a memória corrigida para 16 GB de RAM | 15–17 fps |
-| 29/11/2026 | Código anterior (branch `windows10-agility-sdk`) | 4,3 fps |
+| 2026-11-30 | VIx-dev's code becomes the repository's default; credits and contribution guide; README in English | unchanged |
+| 2026-11-30 | The project is renamed VIx-dev; its own README; `scripts/play-vix.ps1` | unchanged |
+| 2026-11-30 | Stable mode (0 hangs in 17 runs) and fast mode with 22 ms less per frame | 11–12 / 14–15 fps |
+| 2026-11-29 | On-screen usage, mouse and keys, 88,560 of 88,561 pipelines prepared | 14–17 fps |
+| 2026-11-29 | New base (VIctory-NVIDIA) with memory use fixed for 16 GB of RAM | 15–17 fps |
+| 2026-11-29 | Earlier code (branch `windows10-agility-sdk`) | 4.3 fps |

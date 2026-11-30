@@ -1,10 +1,10 @@
 # Plays with VIx-dev's settings (vix-env.ps1), on mouse and keyboard.
 #   play-vix.ps1 -Game 'D:\dump\game_scarlett_master.exe' -Data 'D:\vix-data'
 #     -Build     builds victory.exe first
-#     -Preparar  translates the shaders and makes the known pipelines, and plays nothing (once per build or driver)
-#     -Rapido    more frames, but the card hangs in the opening now and then (README.md, "Falhas conhecidas")
-#     -Controle  a controller alone
-param([Parameter(Mandatory)][string]$Game, [Parameter(Mandatory)][string]$Data, [switch]$Build, [switch]$Preparar, [switch]$Rapido, [switch]$Controle)
+#     -Prepare   translates the shaders and makes the known pipelines, and plays nothing (once per build or driver)
+#     -Fast      more frames, but the card hangs in the opening now and then (README.md, "Known issues")
+#     -Controller a controller alone
+param([Parameter(Mandatory)][string]$Game, [Parameter(Mandatory)][string]$Data, [switch]$Build, [switch]$Prepare, [switch]$Fast, [switch]$Controller)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 $exe = Join-Path $repo 'target\release\victory.exe'   # the driver keeps what it compiles by this path
@@ -24,7 +24,7 @@ $env:VICTORY_GAME_DIR = Split-Path $Game
 $env:NO_COLOR = '1'
 New-Item -ItemType Directory -Force $env:VICTORY_CACHE_DIR, $env:VICTORY_DATA_DIR | Out-Null
 Set-Location $repo
-if ($Preparar) {
+if ($Prepare) {
     $files = @('shaders.rpf', (Split-Path $Game -Leaf), 'XboxBvhBuilder.dll', 'amd_fidelityfx_upscaler_xbox.dll') |
         ForEach-Object { Join-Path $env:VICTORY_GAME_DIR $_ } | Where-Object { Test-Path $_ }
     & $exe shaders $files
@@ -32,8 +32,8 @@ if ($Preparar) {
     & $exe warm --jobs 1    # AMD's compiler ends processes when more than one makes pipelines
     exit $LASTEXITCODE
 }
-if (-not $Rapido) { $env:VICTORY_SPARE_OPEN = '1' }
-if (-not $Controle) { $env:VICTORY_MNK = '1' }
+if (-not $Fast) { $env:VICTORY_SPARE_OPEN = '1' }
+if (-not $Controller) { $env:VICTORY_MNK = '1' }
 $env:VICTORY_D3D12_DRED = 'faults'   # a hang of the card says in the log what it read
 $env:VICTORY_LOG_FILE = Join-Path $Data 'play.log'
 & $exe run $Game --console series-s --execute

@@ -1,4 +1,4 @@
-# VIx-dev's settings for a small PC: an AMD card of 8 GB, 16 GB of RAM (README.md, "Meu PC").
+# VIx-dev's settings for a small PC: an AMD card of 8 GB, 16 GB of RAM (README.md, "Test machine").
 # Dot-sourced by play-vix.ps1. The base is `victory play`'s own list (apps\victory\src\play.rs).
 $s = Get-Content (Join-Path $PSScriptRoot '..\apps\victory\src\play.rs') -Raw
 $s = $s.Substring($s.IndexOf('const SETTINGS:')); $s = $s.Substring(0, $s.IndexOf('];'))
