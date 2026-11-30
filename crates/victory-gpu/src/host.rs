@@ -1001,7 +1001,25 @@ pub(crate) fn removal_context() -> String {
 /// host device removed.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !(trail_on() || dred_any()) {
+        return;
+    }
+    let first = !SAID.swap(true, Ordering::Relaxed);
+    if first
+        && dred_any()
+        && let Some(host) = made_host()
+    {
+        // First, and without a lock: the rest may wait for one a thread that
+        // failed holds.
+        tracing::error!("device-removed data in short{}", host.removal_short());
+    }
+    if !first {
+        // Another thread says it, and the caller may end the process.
+        let began = std::time::Instant::now();
+        while !DONE.load(Ordering::Acquire) && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
@@ -1009,6 +1027,7 @@ pub(crate) fn log_removal_context() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
     }
+    DONE.store(true, Ordering::Release);
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -9376,6 +9395,58 @@ impl Host {
     /// at and what the draws and dispatches in flight there run (or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        self.removal_text(runs)
+    }
+
+    /// The faulting address and the lists that stopped, taking no lock.
+    fn removal_short(&self) -> String {
+        use std::fmt::Write;
+        let mut text = String::new();
+        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else { return text };
+        // SAFETY: as in `removal_text`.
+        unsafe {
+            if let Ok(fault) = dred.GetPageFaultAllocationOutput1() {
+                let _ = write!(text, "; page fault at {:#x}", fault.PageFaultVA);
+                for (what, head) in [("inside", fault.pHeadExistingAllocationNode), ("inside freed", fault.pHeadRecentFreedAllocationNode)] {
+                    let mut node = head;
+                    for _ in 0..8 {
+                        let Some(n) = node.as_ref() else { break };
+                        let name = if n.ObjectNameW.is_null() { String::new() } else { n.ObjectNameW.to_string().unwrap_or_default() };
+                        let _ = write!(text, "; {what} \"{name}\"");
+                        node = n.pNext;
+                    }
+                }
+            }
+            let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() else { return text };
+            let mut node = crumbs.pHeadAutoBreadcrumbNode;
+            while let Some(p) = node.as_ref() {
+                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                if done > 0 && done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                    let name = if p.pCommandListDebugNameW.is_null() {
+                        String::new()
+                    } else {
+                        p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                    };
+                    let history = std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+                    let from = done.saturating_sub(12) as usize;
+                    let to = (done as usize + 6).min(history.len());
+                    let ops: Vec<i32> = history[from..to].iter().map(|o| o.0).collect();
+                    let _ = write!(text, "; \"{name}\" stopped at {done} of {} (ops from {from}: {ops:?})", p.BreadcrumbCount);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(pipelines) = list_number(&name).and_then(|n| {
+                        LIST_NOTES.try_lock().ok()?.get(&n)?.1.upgrade()
+                    }) && let Ok(pipelines) = pipelines.try_lock()
+                    {
+                        let _ = write!(text, " pipelines {pipelines:?}");
+                    }
+                }
+                node = p.pNext;
+            }
+        }
+        text
+    }
+
+    fn removal_text(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             return String::new();
         };
