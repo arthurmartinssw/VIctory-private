@@ -82,7 +82,7 @@ pub const fn fallback_key(control: PadControl) -> u8 {
         PadControl::Right => VK_RIGHT,
         PadControl::LeftShoulder => b'Q',
         PadControl::RightShoulder => b'E',
-        PadControl::LeftStick => b'F',
+        PadControl::LeftStick => b'G',
         PadControl::RightStick => b'H',
         PadControl::LeftTrigger => b'Z',
         PadControl::RightTrigger => b'C',

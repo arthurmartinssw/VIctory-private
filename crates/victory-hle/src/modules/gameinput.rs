@@ -86,6 +86,8 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+/// See [`State::pressed`].
+const LATCH_US: u64 = 600_000;
 const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
@@ -127,8 +129,8 @@ const POLL: Duration = Duration::from_millis(8);
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
 /// where a US keyboard has them ([`pad_key`]): the same keys under the
 /// fingers on every layout (Z/Q/S/D on AZERTY).
-/// Extra shooter bindings append Space (A), R (B), LShift/RShift (L3), LCtrl/RCtrl (R3).
-const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+/// Extra ones where PC players expect them: Space (X), R (B), F (Y), V (View), LShift/RShift (A), LCtrl/RCtrl (L3).
+const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (fallback_key(PadControl::Menu), MENU),
     (fallback_key(PadControl::View), VIEW),
     (fallback_key(PadControl::A), A),
@@ -143,12 +145,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
     (fallback_key(PadControl::LeftStick), LEFT_STICK),
     (fallback_key(PadControl::RightStick), RIGHT_STICK),
-    (0x20, A),           // Space
+    (0x20, X),           // Space
+    (b'F', Y),
+    (b'V', VIEW),
     (b'R', B),           // Reload / Back
-    (0xA0, LEFT_STICK),  // LShift
-    (0xA1, LEFT_STICK),  // RShift
-    (0xA2, RIGHT_STICK), // LCtrl
-    (0xA3, RIGHT_STICK), // RCtrl
+    (0xA0, A),           // LShift
+    (0xA1, A),           // RShift
+    (0xA2, LEFT_STICK),  // LCtrl
+    (0xA3, LEFT_STICK),  // RCtrl
 ];
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
@@ -799,6 +803,10 @@ struct State {
     /// not a device the title can use, and counting it as one would take the
     /// keyboard's stand-in pad away.
     shown_input: [bool; PADS],
+    /// What the keyboard and mouse pressed since the title last took a pad's
+    /// reading, and when: held until it does, for [`LATCH_US`] at most (a tap
+    /// between two frames of a slow title would go unseen).
+    pressed: Option<(PadState, u64)>,
 }
 
 pub struct Hub {
@@ -848,6 +856,7 @@ impl Hub {
                 running: Vec::new(),
                 look: MouseLook::default(),
                 shown_input: [false; PADS],
+                pressed: None,
             }),
             returned: Condvar::new(),
         }));
@@ -949,7 +958,7 @@ impl State {
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
-        let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        let base_fallback = self.latched(merged(fallback_for_seat(&keys, overlay.seat), overlay.pad), now);
         if one_pad {
             let pad = pads
                 .into_iter()
@@ -1005,6 +1014,24 @@ impl State {
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// `pad` with the buttons and triggers pressed since the title last took
+    /// a pad's reading ([`State::pressed`]).
+    fn latched(&mut self, pad: PadState, now: u64) -> PadState {
+        let down = pad.buttons != 0 || pad.left_trigger > 0.0 || pad.right_trigger > 0.0;
+        let was = self.pressed.take().filter(|&(_, at)| now.saturating_sub(at) <= LATCH_US);
+        let (held, at) = was.unwrap_or_default();
+        let held = PadState {
+            buttons: pad.buttons | held.buttons,
+            left_trigger: pad.left_trigger.max(held.left_trigger),
+            right_trigger: pad.right_trigger.max(held.right_trigger),
+            ..pad
+        };
+        if down || was.is_some() {
+            self.pressed = Some((held, if down { now } else { at }));
+        }
+        held
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -1186,7 +1213,10 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
+    if kind & GAMEPAD_KIND != 0 {
+        state.pressed = None;
+    }
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -3925,12 +3955,35 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A | B | LEFT_STICK | RIGHT_STICK,
+                buttons: A | B | X | LEFT_STICK | RIGHT_STICK,
                 left_trigger: 1.0,
                 right_trigger: 1.0,
                 ..Default::default()
             }
         );
+        release(r);
+
+        // A tap between two readings is seen once, then gone.
+        host.lock().unwrap().overlay = PadState::default();
+        for keys in [vec![], vec![key(b'F')], vec![]] {
+            hub.poll();
+            release(current(hub, GAMEPAD_KIND, FALLBACK).unwrap());
+            host.lock().unwrap().keys = keys;
+            hub.poll();
+        }
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, 0);
+        release(r);
+        host.lock().unwrap().keys = vec![key(b'F')];
+        hub.poll();
+        host.lock().unwrap().keys = vec![];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, Y, "let go before the title looked");
+        release(r);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, 0);
         release(r);
 
         // Multi-pad mode also merges overlay onto the active first pad.
@@ -4147,30 +4200,30 @@ mod tests {
     #[test]
     fn driver_vs_passenger_seat_remaps_throttle_pitch_and_mouse_buttons() {
         let keys = vec![key(b'W'), key(b'F'), key(0x20), key(0xA0), key(0xA2)];
-        // On foot / passenger: W drives left_y, LShift/LCtrl press L3/R3.
+        // On foot / passenger: W drives left_y, LShift/LCtrl press A/L3.
         let on_foot = fallback_for_seat(&keys, VehicleSeat::None);
         assert_eq!(on_foot.left_y, 1.0);
         assert_eq!(on_foot.right_trigger, 0.0);
-        assert_eq!(on_foot.buttons, A | LEFT_STICK | RIGHT_STICK);
+        assert_eq!(on_foot.buttons, A | X | Y | LEFT_STICK);
 
         let passenger = fallback_for_seat(&keys, VehicleSeat::Passenger);
         assert_eq!(passenger, on_foot);
 
-        // Driver: W/S -> RT/LT, disconnected from left_y; LShift/LCtrl -> left_y (+1/-1) with L3/R3 suppressed; F -> L3 horn kept.
+        // Driver: W/S -> RT/LT, disconnected from left_y; LShift/LCtrl -> left_y (+1/-1) with A/L3 suppressed; F -> Y kept.
         let driver = fallback_for_seat(&[key(b'W'), key(b'F'), key(0x20)], VehicleSeat::Driver);
         assert_eq!(driver.right_trigger, 1.0);
         assert_eq!(driver.left_trigger, 0.0);
         assert_eq!(driver.left_y, 0.0);
-        assert_eq!(driver.buttons, A | LEFT_STICK);
+        assert_eq!(driver.buttons, X | Y);
 
         let driver_brake = fallback_for_seat(&[key(b'S'), key(0xA2)], VehicleSeat::Driver);
         assert_eq!(driver_brake.left_trigger, 1.0);
         assert_eq!(driver_brake.left_y, -1.0);
-        assert_eq!(driver_brake.buttons, 0); // LCtrl -> R3 suppressed
+        assert_eq!(driver_brake.buttons, 0); // LCtrl -> L3 suppressed
 
         let driver_pitch = fallback_for_seat(&[key(0xA0), key(0xA1), key(0xA3)], VehicleSeat::Driver);
         assert_eq!(driver_pitch.left_y, 1.0);
-        assert_eq!(driver_pitch.buttons, 0); // LShift/RShift -> L3 & RCtrl -> R3 suppressed
+        assert_eq!(driver_pitch.buttons, 0); // LShift/RShift -> A & RCtrl -> L3 suppressed
 
         // Driver mouse buttons when wheel closed: RMB -> LB, LMB -> RB, MMB -> R3.
         assert_eq!(

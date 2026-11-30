@@ -274,6 +274,53 @@ fn cpu_percent(before: (u64, u64, u64), now: (u64, u64, u64), seconds: f64, core
     (game.clamp(0.0, 100.0), pc.clamp(0.0, 100.0))
 }
 
+/// The frame-rate line, made again once a second: the frames rendered (and,
+/// while frame generation shows more, those shown), and what the game's
+/// process and the PC take. Called once a frame.
+pub(super) fn usage() -> Option<String> {
+    struct Last {
+        at: Instant,
+        frames: u32,
+        cpu: (u64, u64, u64),
+        counters: Counters,
+        line: Option<String>,
+    }
+    static LAST: std::sync::Mutex<Option<Last>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(|| Last {
+        at: Instant::now(),
+        frames: 0,
+        cpu: cpu_times(),
+        counters: Counters::now(),
+        line: None,
+    });
+    last.frames += 1;
+    let seconds = last.at.elapsed().as_secs_f64();
+    if seconds >= 1.0 {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let (cpu, counters) = (cpu_times(), Counters::now());
+        let idle = counters.since(last.counters, 1.0)[1] / 1e6;
+        let (free, total, _) = pc_memory();
+        let [budget, used, ..] = super::host().and_then(|h| h.video_memory()).unwrap_or_default();
+        last.line = Some(usage_line(
+            f64::from(last.frames) / seconds,
+            crate::streamline::shown_per_frame(),
+            [cpu_percent(last.cpu, cpu, seconds, cores).1, 100.0 * (1.0 - idle / seconds).clamp(0.0, 1.0)],
+            [used, budget, total.saturating_sub(free), total],
+        ));
+        (last.at, last.frames, last.cpu, last.counters) = (Instant::now(), 0, cpu, counters);
+    }
+    last.line.clone()
+}
+
+/// [`usage`]'s text: the PC's CPU and the card in percent; the card's memory
+/// the game has of what Windows gives it, and the PC's in use of all, in GB.
+fn usage_line(fps: f64, shown: u32, [cpu, gpu]: [f64; 2], bytes: [u64; 4]) -> String {
+    let [vram, budget, ram, total] = bytes.map(|b| b as f64 / (1u64 << 30) as f64);
+    let generated = if shown > 1 { format!(" FG {:.0}", fps * f64::from(shown)) } else { String::new() };
+    format!("FPS {fps:.1}{generated}  CPU {cpu:.0}%  GPU {gpu:.0}%  VRAM {vram:.1}/{budget:.1}  RAM {ram:.1}/{total:.0}")
+}
+
 /// What the panel says of the PC beside the run's counters.
 #[derive(Clone, Copy, Default)]
 struct Pc {
@@ -1031,6 +1078,15 @@ mod tests {
 
     /// CPU use in percent: the game's of all processors, the PC's of its
     /// busy time.
+    #[test]
+    fn the_usage_line_fits_the_menus_box() {
+        let gib = |n: u64| n << 30;
+        let line = super::usage_line(14.2, 1, [71.4, 88.0], [gib(7), gib(6), gib(14), gib(15)]);
+        assert_eq!(line, "FPS 14.2  CPU 71%  GPU 88%  VRAM 7.0/6.0  RAM 14.0/15");
+        let line = super::usage_line(120.0, 1, [100.0, 100.0], [gib(17), gib(15), gib(60), gib(64)]);
+        assert!(line.len() <= 60, "{line}");
+    }
+
     #[test]
     fn cpu_use_is_told_in_percent() {
         // One second on 4 processors; the game used 2 s of CPU; the PC was

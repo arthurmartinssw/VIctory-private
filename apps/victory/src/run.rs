@@ -391,12 +391,11 @@ pub fn run(
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    // Series S keeps its established title dimensions. Series X uses the
-    // existing startup scale patch only when the host upscaler passed preflight.
-    let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
+    // The startup scale patch only when the host upscaler, which takes any
+    // size as DLSS does, passed preflight.
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
-        available.dlss,
+        available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path,
+        available.dlss || pc_fsr,
         asked.series_s,
         asked.mode,
     );

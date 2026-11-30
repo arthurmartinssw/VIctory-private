@@ -204,16 +204,16 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
     without firing).
   - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
-    (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
-    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
-    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
+    (aim), `MMB` / `H` = R3, `Ctrl` / `G` = L3, `Shift` / `Enter` = A,
+    `R` / `Backspace` = B, `Space` / `X` = X, `F` / `Y` = Y, `Q` = LB, `E` = RB,
+    `Esc` = Menu, `Tab` / `V` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
     `Z`/`C` also drive the stand-in right stick and triggers).
   - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
     mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
     inverts wheel direction).
   - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
     (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
-    (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
+    (bikes/boats), `Space` = X, `E` = RB (handbrake), `F` = Y, `G` = L3 (horn), `MMB` = R3
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
   - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
     `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),

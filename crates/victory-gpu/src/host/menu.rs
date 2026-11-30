@@ -708,14 +708,8 @@ fn fps_line() -> Option<String> {
     if super::panel::shown().load(Ordering::Relaxed) {
         return None;
     }
-    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
-    if fps <= 0.0 {
-        return None;
-    }
-    Some(match crate::streamline::shown_per_frame() {
-        1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    })
+    let line = super::panel::usage()?;
+    Some(line.chars().take(COLUMNS as usize).collect())
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
