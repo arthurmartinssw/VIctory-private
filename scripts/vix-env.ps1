@@ -13,6 +13,7 @@ $env:VICTORY_POOL_SMALL = '1'                   # small textures at 4 KiB: hundr
 $env:VICTORY_SAMPLED_EVICT = '1'                # textures no shader reads leave the card, others come in
 # 16 GB of RAM (the memory shared with the card is half of it)
 $env:VICTORY_BUFFER_POOL = 'upload'             # off by default under 24 GB: the card hangs in the opening without it
+$env:VICTORY_CARD_CPU_HEAP = '1'               # over 1 GB less shared memory: the CPU's side of copies on the card is pageable
 $env:VICTORY_WINDOW_KB = '256'; $env:VICTORY_WINDOW_TAILS = '1'
 $env:VICTORY_COMMIT_FLOOR_MB = '2048'; $env:VICTORY_MEMORY_FLOOR_MB = '256'
 $env:VICTORY_SUBMIT_DEPTH = '8'; $env:VICTORY_STAGING_MB = '192'

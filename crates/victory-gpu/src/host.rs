@@ -701,7 +701,58 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    let ms = ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram());
+    if shared_pressed() { ms.min(500) } else { ms }
+}
+
+/// The PC's memory shared with the card that the last look found free, less what was made
+/// since, and when that look was (ms).
+static SHARED_LEFT: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(u64::MAX), std::sync::atomic::AtomicU64::new(0)];
+
+/// Bytes of the shared memory's budget kept for what cannot be refused (command lists,
+/// uploads, title buffers): no new window of title memory is made in them, and with less
+/// than twice as much free, idle windows go early. A scene cut asked for 1.4 GB of windows
+/// in 2 s; with no memory left a command list did not close, which ended the run.
+/// `VICTORY_SHARED_FLOOR_MB`: 384 by default, 0 for none.
+fn shared_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(384) << 20
+    })
+}
+
+/// What of the shared memory's budget is free, looked at every 50 ms at most. `None`: the
+/// floor is off or the system does not say.
+fn shared_left() -> Option<u64> {
+    if shared_floor() == 0 {
+        return None;
+    }
+    let (now, last) = (now_ms(), SHARED_LEFT[1].load(Ordering::Relaxed));
+    if (last == 0 || now >= last + 50)
+        && SHARED_LEFT[1].compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let left = host().and_then(|h| h.video_memory_groups()).map_or(u64::MAX, |[_, [budget, used, ..]]| budget.saturating_sub(used));
+        SHARED_LEFT[0].store(left, Ordering::Relaxed);
+    }
+    Some(SHARED_LEFT[0].load(Ordering::Relaxed)).filter(|&left| left != u64::MAX)
+}
+
+/// Whether the shared memory is short enough for idle windows to go early ([`shared_floor`]).
+fn shared_pressed() -> bool {
+    shared_left().is_some_and(|left| left < 2 * shared_floor())
+}
+
+/// Whether a new window of `len` bytes of title memory may be made ([`shared_floor`]).
+pub(crate) fn shared_room(len: u64) -> bool {
+    let room = shared_left().is_none_or(|left| left >= shared_floor().saturating_add(len));
+    if !room {
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let times = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
+            tracing::warn!(len, times, "a window of title memory refused: the memory shared with the card is nearly full (VICTORY_SHARED_FLOOR_MB)");
+        }
+    }
+    room
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -763,7 +814,7 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last + if shared_pressed() { 250 } else { 1000 }
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -3917,6 +3968,7 @@ impl Deferred {
         // the pool (`uav_pool`).
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
+        uavs.extend(self.placed_cbv.take().map(|(buffer, size, _)| (buffer, size)));
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -3941,7 +3993,6 @@ impl Deferred {
         self.framegen_camera = Default::default();
         self.detiles.clear();
         self.placed_written.clear();
-        self.placed_cbv = None;
     }
 }
 
@@ -3951,6 +4002,7 @@ impl Drop for Deferred {
         give_uploads(std::mem::take(&mut self.pooled));
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
+        uavs.extend(self.placed_cbv.take().map(|(buffer, size, _)| (buffer, size)));
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -15620,6 +15672,9 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
+        if shared_pressed() {
+            return 300;
+        }
         const PRESSED_MS: u64 = 1500;
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
@@ -15824,6 +15879,9 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        let _ = SHARED_LEFT[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            (left != u64::MAX).then(|| left.saturating_sub(size))
+        });
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer

@@ -29,6 +29,8 @@ use crate::{HleModule, hle_export};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
 #[cfg(windows)]
+pub mod loopback;
+#[cfg(windows)]
 pub mod output;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;

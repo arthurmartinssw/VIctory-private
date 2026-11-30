@@ -748,6 +748,11 @@ extern "system" fn window_proc(
             }
         }
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 && !f1_open => match wparam as u32 {
+            0x75 => {
+                // VK_F6 starts and ends a video of the game
+                super::record::toggle(hwnd);
+                return 0;
+            }
             0x77 if super::gameinput::native_mouse_enabled() => {
                 // VK_F8 toggles vehicle camera auto-center bypass
                 crate::mousehook::toggle_vehicle_auto_center();

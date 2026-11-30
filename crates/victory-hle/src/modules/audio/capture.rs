@@ -12,38 +12,14 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
-};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::Media::Audio::{AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, Sleep, WaitForSingleObject,
 };
-use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
-const RATE: u32 = 48_000;
-const FRAME_BYTES: usize = 4;
-
-/// Activation completes asynchronously; the recording thread polls for it.
-#[implement(IActivateAudioInterfaceCompletionHandler)]
-struct Activated;
-
-impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
-    fn ActivateCompleted(
-        &self,
-        _: Ref<IActivateAudioInterfaceAsyncOperation>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-}
+use super::loopback::{FRAME_BYTES, RATE, open};
 
 /// Names the process to record, in the recorder's environment.
 const TARGET: &str = "VICTORY_AUDIO_CAPTURE_OF";
@@ -121,63 +97,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let target = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?;
-        let params = AUDIOCLIENT_ACTIVATION_PARAMS {
-            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                    TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                },
-            },
-        };
-        /// A `PROPVARIANT` holding a blob (`VT_BLOB`).
-        #[repr(C)]
-        struct Blob {
-            vt: u16,
-            reserved: [u16; 3],
-            size: u32,
-            data: *const AUDIOCLIENT_ACTIVATION_PARAMS,
-        }
-        let blob = Blob {
-            vt: 0x41,
-            reserved: [0; 3],
-            size: size_of_val(&params) as u32,
-            data: &params,
-        };
-        let handler: IActivateAudioInterfaceCompletionHandler = Activated.into();
-        let operation = ActivateAudioInterfaceAsync(
-            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-            &IAudioClient::IID,
-            Some((&raw const blob).cast()),
-            &handler,
-        )?;
-        let client = loop {
-            let (mut hr, mut client) = (HRESULT(0), None::<IUnknown>);
-            // Fails (`E_ILLEGAL_METHOD_CALL`) until activation completes.
-            if operation.GetActivateResult(&mut hr, &mut client).is_ok() {
-                hr.ok()?;
-                break client.ok_or("no audio client")?.cast::<IAudioClient>()?;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: 2,
-            nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * FRAME_BYTES as u32,
-            nBlockAlign: FRAME_BYTES as u16,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            10_000_000,
-            0,
-            &format,
-            None,
-        )?;
-        let capture: IAudioCaptureClient = client.GetService()?;
+        let (client, capture) = open(pid)?;
         let mut file = File::create(path)?;
         file.write_all(&header(0))?;
         client.Start()?;

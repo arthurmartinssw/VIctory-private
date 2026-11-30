@@ -2,7 +2,7 @@
 #   play-vix.ps1 -Game 'D:\dump\game_scarlett_master.exe' -Data 'D:\vix-data'
 #     -Build     builds victory.exe first
 #     -Prepare   translates the shaders and makes the known pipelines, and plays nothing (once per build or driver)
-#     -Fast      a 960x540 scene upscaled by AMD's FSR (amd_fidelityfx_upscaler_dx12.dll, in VICTORY_FIDELITYFX_DIR)
+#     -Fast      a 960x540 scene upscaled by AMD's FSR, without motion blur (amd_fidelityfx_upscaler_dx12.dll, in VICTORY_FIDELITYFX_DIR)
 #     -Controller a controller alone
 param([Parameter(Mandatory)][string]$Game, [Parameter(Mandatory)][string]$Data, [switch]$Build, [switch]$Prepare, [switch]$Fast, [switch]$Controller)
 $ErrorActionPreference = 'Stop'
@@ -13,7 +13,7 @@ $Data = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
 if ("$Data\".StartsWith("$repo\", 'OrdinalIgnoreCase')) { throw "-Data must lie outside the repository: $Data" }
 if ($Build -or -not (Test-Path $exe)) {
     Push-Location $repo
-    try { cargo build --release --locked -p victory } finally { Pop-Location }
+    try { cargo build --release --locked -p victory -p vix-record } finally { Pop-Location }
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 . "$PSScriptRoot\vix-env.ps1"
@@ -32,7 +32,7 @@ if ($Prepare) {
     & $exe warm --jobs 1    # AMD's compiler ends processes when more than one makes pipelines
     exit $LASTEXITCODE
 }
-if ($Fast) { $env:VICTORY_PC_FSR = '1'; $env:VICTORY_DLSS_MODE = 'performance' }
+if ($Fast) { $env:VICTORY_PC_FSR = '1'; $env:VICTORY_DLSS_MODE = 'performance'; $env:VICTORY_MOTION_BLUR = '0' }
 if (-not $Controller) { $env:VICTORY_MNK = '1' }
 $env:VICTORY_D3D12_DRED = 'faults'   # a hang of the card says in the log what it read
 $env:VICTORY_LOG_FILE = Join-Path $Data 'play.log'

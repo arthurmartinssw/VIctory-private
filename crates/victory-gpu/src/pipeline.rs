@@ -250,6 +250,43 @@ impl Shader {
     }
 }
 
+/// `VICTORY_MOTION_BLUR=0`: the title's half-resolution motion blur (PS_MotionBlurLowRes) with
+/// the length of the motion set to 0, whose path in it blurs nothing; the pass and the one that
+/// puts it over the frame run as before. `None`: another shader, or the switch is not set. From
+/// Bebrik229/VIctory-NVIDIA-Hybrid (motion_blur.rs).
+#[cfg(windows)]
+fn without_motion_blur(
+    bytes: &[u8],
+    container: &victory_shader::Container<'_>,
+    programs: &[victory_shader::NativeProgram],
+) -> Option<victory_shader::emit::HostShader> {
+    use victory_shader::{HwStage, ShaderError, emit, io, resource, spill, structure};
+    const LOW_RES: &str = "c19a0b6c544d5e78c319a4086f21c62a97bfd428320a913918ce9a77e7cc6628";
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if bytes.len() != 2164
+        || !*OFF.get_or_init(|| std::env::var_os("VICTORY_MOTION_BLUR").is_some_and(|v| v == "0"))
+        || blake3::hash(bytes).to_hex().as_str() != LOW_RES
+    {
+        return None;
+    }
+    let mut ps = programs.iter().find(|p| p.stage == HwStage::Ps)?.clone();
+    let made = (|| {
+        // v_mul_legacy_f32 v13, 0.5, v11 -> v_mov_b32 v13, 0
+        let length = ps.code.get_mut(0x94..0x98).filter(|word| **word == 0x0e1a_16f0_u32.to_le_bytes());
+        length.ok_or(ShaderError::Malformed("no motion length"))?.copy_from_slice(&0x7e1a_0280_u32.to_le_bytes());
+        let ir = spill::build(&ps)?;
+        let control = structure::structure(&ir)?;
+        let resources = resource::track(&ir, &ps.layout, ps.stage, Some(&control))?;
+        let signature = io::raise(&ir, &ps)?;
+        emit::emit(container, &ps, &ir, &control, &signature, &resources)
+    })();
+    match &made {
+        Ok(_) => tracing::info!("the title's motion blur is left out (VICTORY_MOTION_BLUR=0)"),
+        Err(error) => tracing::warn!(%error, "the title's motion blur stays"),
+    }
+    made.ok()
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
@@ -262,6 +299,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     };
     let host = if masked {
         crate::shader_cache::host_shader_masked(container)?
+    } else if let Some(still) = without_motion_blur(container, &c, &programs) {
+        still
     } else {
         crate::shader_cache::host_shader(container)?
     };

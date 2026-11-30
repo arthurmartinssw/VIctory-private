@@ -708,26 +708,23 @@ impl HostList {
             (from, slot)
         };
         if cbv_slot.is_none() {
-            let cap = alloc.max(64 << 10);
-            let buf = host.uav_buffer(cap)?;
+            let cap = uav_pool::uav_bucket_size(alloc);
+            let buf = uav_pool::take_uav(host, cap)?;
             name(&buf, || "placed constants on the card".into());
-            let old = {
-                let mut deferred = self.deferred();
-                match deferred.placed_cbv.as_mut() {
-                    Some((existing, existing_cap, used)) if *used + alloc <= *existing_cap => {
-                        let at = *used;
-                        *used += alloc;
-                        cbv_slot = Some((existing.clone(), at, true));
-                        None
-                    }
-                    _ => {
-                        cbv_slot = Some((buf.clone(), 0, false));
-                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, _, _)| b)
+            let mut deferred = self.deferred();
+            match deferred.placed_cbv.as_mut() {
+                Some((existing, existing_cap, used)) if *used + alloc <= *existing_cap => {
+                    let at = *used;
+                    *used += alloc;
+                    cbv_slot = Some((existing.clone(), at, true));
+                    deferred.retired_uavs.push((buf, cap));
+                }
+                _ => {
+                    cbv_slot = Some((buf.clone(), 0, false));
+                    if let Some((old, size, _)) = deferred.placed_cbv.replace((buf, cap, alloc)) {
+                        deferred.retired_uavs.push((old, size));
                     }
                 }
-            };
-            if let Some(old) = old {
-                self.keep(&old);
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
