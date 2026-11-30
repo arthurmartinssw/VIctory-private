@@ -7,12 +7,24 @@ a CPU, o executável de Xbox Series do GTA VI a partir do dump do **seu próprio
 > O projeto é experimental: ainda **não** é jogável com conforto. O que funciona, o que
 > falha e os números medidos estão abaixo. Última atualização: **30/11/2026**.
 
-| | |
+## Créditos: em que o VIx-dev se baseia
+
+Quase todo o código deste repositório foi escrito por outras pessoas. O VIx-dev só existe
+por causa delas; o que este port acrescenta está em
+[O que este port mudou](#o-que-este-port-mudou).
+
+| Projeto | Papel aqui |
 |---|---|
-| Base direta | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) |
-| Projeto original | [Marvisak/VIctory](https://github.com/Marvisak/VIctory) |
-| Versões AMD que entram na base | foxhound, VIctory-7900XTX e VIctory-Belobug-AMD (créditos no histórico e em [docs](docs/README-foxhound.md)) |
-| Licença | [GPL-3.0](LICENSE), a mesma dos projetos acima |
+| **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** | **o projeto original**, de onde tudo parte |
+| **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** | **a base direta** deste código (a partir de `41adb551`) |
+| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | versão afinada em AMD, sobre a qual a VIctory-NVIDIA foi construída |
+| avatarmanz/VIctory-7900XTX e Belobug/VIctory-Belobug-AMD | versões AMD cujo código está na base (não encontrei os repositórios em 30/11/2026) |
+| [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | despejo de texturas e economia de memória |
+| fxceless, [BlueCatsz](https://github.com/BlueCatsz/VIctory), TaynanGT, ItsMK1 e muitos outros | partes da base; o histórico do git e os comentários do código dizem o quê |
+| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) | consultado como referência; nenhum código veio de lá |
+
+O histórico de commits dos autores foi mantido. A licença é a [GPL-3.0](LICENSE), a mesma
+do VIctory e da VIctory-NVIDIA. Quem redistribuir precisa manter a licença e os créditos.
 
 O nome do projeto mudou, mas o programa continua se chamando `victory.exe`, e as opções,
 `VICTORY_*`. O README da base está em
@@ -25,7 +37,7 @@ O projeto não tem relação com a Rockstar Games, a Take-Two, a Microsoft, a AM
 **Conteúdo:** [Meu PC](#meu-pc) · [Como está rodando](#como-está-rodando) ·
 [Como rodar](#como-rodar) · [Testes](#testes) · [Falhas conhecidas](#falhas-conhecidas) ·
 [Em outras máquinas](#em-outras-máquinas) · [O que este port mudou](#o-que-este-port-mudou) ·
-[Registro de avanços](#registro-de-avanços)
+[Para colaborar](#para-colaborar) · [Registro de avanços](#registro-de-avanços)
 
 ---
 
@@ -89,7 +101,7 @@ Para comparar: o primeiro código que usei neste PC fazia ~1 a 2 fps na abertura
 ### 1. Baixar e compilar
 
 ```powershell
-git clone --branch shared-memory-16gb https://github.com/arthurmartinssw/VIx-dev
+git clone https://github.com/arthurmartinssw/VIx-dev
 cd VIx-dev
 cargo build --release --locked -p victory
 ```
@@ -235,6 +247,33 @@ Sobre a base VIctory-NVIDIA:
 - **FSR da AMD** em qualquer escala também no perfil Series S.
 - **Diagnóstico**: endereço lido e listas paradas quando a placa trava, em toda compilação,
   e um censo de memória da placa (`VICTORY_ALLOC_CENSUS=1`).
+
+## Para colaborar
+
+| Branch | O que tem |
+|---|---|
+| **`shared-memory-16gb`** | o código do VIx-dev (o principal): parta daqui |
+| `windows10-agility-sdk` | o código anterior deste port, sobre o VIctory original; parado |
+| `main` | o VIctory original, sem mudanças nossas; só referência |
+
+1. Compile e prepare como em [Como rodar](#como-rodar) e leia o [AGENTS.md](AGENTS.md), que
+   explica a organização do código.
+2. Trabalhe em um branch seu e abra um pull request para `shared-memory-16gb`.
+3. Antes de enviar:
+
+   ```powershell
+   cargo test -p victory-gpu --lib --locked -- --test-threads=1
+   ```
+
+   O esperado é 1 falha, a que está em [Testes](#testes). Para os outros módulos:
+   `cargo test --locked -p victory-hle` (e `victory-core`, `victory-game`, `victory`).
+4. Mudou desempenho ou estabilidade? Diga a máquina, a cena, quantas partidas e o antes e
+   depois, e atualize este README (seções e registro de avanços).
+5. Nunca envie nada do jogo, nem capturas: é a [regra número um](docs/asset-policy.md).
+
+**Onde mais preciso de ajuda:** a causa da trava na abertura
+([falha 1](#falhas-conhecidas)), o despejo de texturas com o modo estável (falha 2), medir
+o 540p com FSR (falha 6) e testar em outras placas AMD e no mundo aberto.
 
 ## Registro de avanços
 
