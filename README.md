@@ -21,6 +21,7 @@ because of them; what this port adds is listed under
 | avatarmanz/VIctory-7900XTX and Belobug/VIctory-Belobug-AMD | AMD versions whose code is in the base (their repositories could not be found on 2026-11-30) |
 | [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | texture eviction and memory savings |
 | fxceless, [BlueCatsz](https://github.com/BlueCatsz/VIctory), TaynanGT, ItsMK1 and many others | parts of the base; the git history and the comments in the code say which |
+| [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) | AMD settings compared with ours (`CARD_AWAKE`); no code came from it |
 | [Bebrik229/VIctory-NVIDIA-Hybrid](https://github.com/Bebrik229/VIctory-NVIDIA-Hybrid) | how to leave the game's motion blur out |
 | [xcl-dev/xcl](https://github.com/xcl-dev/xcl) | consulted as a reference; no code came from it |
 
@@ -65,24 +66,24 @@ Every number in this README was measured on this machine.
 |---|---|---|
 | Menus and start screens | 45 to 60 fps or more | 45 to 60 fps or more |
 | Opening cutscene | 4 to 14 fps | 4 to 14 fps |
-| Cell (prologue), standing at the window | **14 to 16 fps** | **15 to 17 fps** |
+| Cell (prologue), standing at the window | 14 to 15.5 fps | **15 to 16.5 fps**; 14 to 15 the same evening without the new settings |
 | Prison, walking (before the memory changes of 2026-11-30) | 11 to 17 fps | not measured |
 | Bank robbery | not tested | reached on 2026-11-30, then ran out of shared memory at a cut; not played again since the fix |
 | Open world | **not tested** | **not tested** |
-| Device hang in the opening | **0 of 10** runs | **0 of 12** runs (1 of 17 just before, issue 1) |
+| Device hang in the opening | **0 of 10** runs | **0 of 18** runs |
 
-Resource use in the cell with `-Fast`: 6.4 to 6.5 GB of VRAM (Windows grants about 6.6), 3.5
-to 3.7 GB of memory shared with the card (the limit is 7.4; up to 6.1 right after cuts), 14 to
-15 of 16 GB of system RAM (the game itself about 9.5), CPU at about 80%, GPU at about 80 to 90%.
+Resource use in the cell with `-Fast`: 5.7 to 5.9 GB of VRAM (Windows grants 6.2 to 6.6), 3.3
+to 3.6 GB of memory shared with the card (the limit is 7.4; up to 5.4 GB right after cuts), 14 to
+15 of 16 GB of system RAM (the game itself about 9), CPU at about 80%, GPU at about 70 to 90%.
 
 For comparison, the first code used on this PC ran at 1 to 2 fps in the opening and 4.3 fps
 in the cell.
 
 | Works | Has problems | Does not work yet |
 |---|---|---|
-| Boot, menus, video with sound | Textures and faces arriving late or wrong after cuts | Ray tracing |
+| Boot, menus, video with sound | Low-detail models in the first seconds after a cut | Ray tracing |
 | Opening cutscene | Device hang in the opening (worked around) | Frame generation (the base only has it with DLSS) |
-| Prologue: cell and prison, with the character under control | Low-detail models right after cuts | |
+| Prologue: cell and prison, with the character under control | Dark interiors (no ray tracing) | |
 | Mouse, keyboard and controller | | |
 | On-screen resource usage | | |
 | Recording videos (F6) | | |
@@ -194,7 +195,8 @@ always after 2 min 15 s.
 |---|---|---|
 | Default: upload buffers in blocks (`VICTORY_BUFFER_POOL=upload`), texture eviction on | 18 | **0** |
 | The same with `VICTORY_CARD_CPU_HEAP=1`: `-Fast` 16 times, default once | 17 | 1 |
-| The same, and the constants of lists on the card from a pool (the default now), all `-Fast` | 12 | **0** |
+| The same, and the constants of lists on the card from a pool, all `-Fast` | 12 | **0** |
+| The same with the settings of the night of 2026-11-30 (the default now), all `-Fast` | 18 (10 of them with one more setting changed) | **0** |
 | `-Fast` short of memory on purpose (`VICTORY_SHARED_FLOOR_MB=2800`), recording a video: over 65,000 windows refused, no error, the picture as usual | 1 | **0** |
 | All CPU buffers in blocks (`VICTORY_BUFFER_POOL=1`), with and without eviction | 18 | **0** |
 | Former stable mode (`VICTORY_SPARE_OPEN=1` and its earlier version), about 20% slower | 17 | **0** |
@@ -221,9 +223,13 @@ prologue's cell and no further.
    slack at the end of blocks, indirect draws without batching, allocators that are not
    shared, and turning off `JOIN_PARTS`, `RELAY_COPY`, `PRELUDE_UPLOADS`, `UPLOAD_AHEAD`,
    `WIDE_BACK` and `JOIN_COPIES`.
-2. **Textures and faces arriving late or wrong after cuts**: in some shots of the opening a
-   face or a shirt shows the wrong pattern for a moment. Textures that never fit in 8 GB
-   (grey skin, black walls) are much rarer now that unused ones leave the card.
+2. **Low detail right after cuts**: for a few seconds after a cut models and textures are
+   simple, and in the opening's first seconds people have no faces yet. Grey faces, white
+   eyes, wrong patterns on clothes, black walls and buildings without textures were one
+   fault: with `LEVELS_ON_DEMAND=auto` whole textures filled the card while 21,000 waited.
+   With `0` only the levels a view shows are kept: about 4,000 wait, 4.5 GB go up in three
+   minutes instead of 17, and in the opening they were right in most shots; now and then one
+   still arrives late.
 3. **Memory spikes at scene cuts**: in the bank the shared memory went from 6.4 to 7.7 GB in
    two seconds and the game closed (`0x8007000E`). It now has over 1 GB more to spare, and
    refuses new copies of game memory before the limit instead of closing: something may be
@@ -244,7 +250,8 @@ try first. The switches are environment variables; the values used here are in
 
 | Your machine | What to change in `vix-env.ps1` |
 |---|---|
-| AMD with 12 GB of VRAM or more | `TEXTURE_ROOM_PERCENT` at 80 to 90; `POOL_SMALL` and `LEVELS_ON_DEMAND` at `0` |
+| AMD with 12 GB of VRAM or more | `TEXTURE_ROOM_PERCENT` at 80 to 90; `POOL_SMALL` at `0` |
+| NVIDIA | without `CARD_AWAKE`: the base measured it slower there |
 | 24 GB of RAM or more | remove `BUFFER_POOL`, `WINDOW_KB`, `WINDOW_TAILS`, `SUBMIT_DEPTH` and `STAGING_MB` |
 | NVIDIA RTX | start from the [base's README](docs/README-victory-nvidia.md): it was made for these cards and has DLSS |
 | More than one card | `$env:VICTORY_ADAPTER = 'RX 7600'` (part of the name) before starting |
@@ -256,7 +263,7 @@ try first. The switches are environment variables; the values used here are in
 | F6 records nothing | `vix-record.exe` is not beside `victory.exe` | build with `-p vix-record`; the log says `no video recorded` and why |
 | `0x887A0006` | issue 1 | check that `BUFFER_POOL` is set; else `VICTORY_SPARE_OPEN=1` (slower), and please report it with the log |
 | `0x887A0007`, or the frame rate suddenly falling to 3 or 4 | VRAM past its limit (see the on-screen usage) | a lower `TEXTURE_ROOM_PERCENT` (`58`); close programs that use the card |
-| Grey skin, black walls | no room for textures | close programs that use VRAM; if the on-screen usage shows VRAM to spare, a higher `TEXTURE_ROOM_PERCENT` |
+| Grey skin, black walls | no room for textures, or `LEVELS_ON_DEMAND` not at `0` | close programs that use VRAM; if the on-screen usage shows VRAM to spare, a higher `TEXTURE_ROOM_PERCENT` |
 | Heavy stutter in every new place | pipelines not made yet | `-Prepare` again, with the game closed |
 | `-Prepare` shows `0xc0000005` | AMD's compiler crashes with more than one process | keep `--jobs 1`, as in the script; repeat with `VICTORY_WARM_BAD=0` |
 | The mouse does not move the camera | started with `-Controller`, or the cursor is released | start without `-Controller`; click the window; F9 |
@@ -319,9 +326,19 @@ On top of VIctory-NVIDIA:
 5. Never submit anything from the game, not even screenshots: that is
    [rule number one](docs/asset-policy.md).
 
-**Where help is needed most:** what reads freed memory ([issue 1](#known-issues)), wrong
-textures after cuts (issue 2), CPU time (issue 5), and testing past the prologue, in the open
+**Where help is needed most:** what reads freed memory ([issue 1](#known-issues)), low
+detail after cuts (issue 2), CPU time (issue 5), and testing past the prologue, in the open
 world and on other AMD cards.
+
+### Measured and left out
+
+Each with the same settings otherwise, one run of three and a half minutes, in the cell:
+
+| Setting | Result |
+|---|---|
+| `WINDOWS_BAR_PERCENT=97` (from victory-amd: more game memory on the card) | 7 fps: what is drawn into left the card, 125 ms a frame; with `RESIDENCY_HIGH=1` as without it |
+| `TEXTURE_MAX=1024` (from victory-amd) | no faster, and textures missing for longer |
+| `HEAP_RECHECK=0`, `HELPER_PRIORITY=0`, `JOIN_PARTS=16` with `LAND_SKIP=1`, `INDIRECT_BATCH=1`, `SUBMIT_DEPTH` at 24 or 64, `THIN_THREADS=6`, `WINDOW_KB=128` | no difference beyond the noise (about 1 fps) |
 
 ## Progress log
 
@@ -329,6 +346,7 @@ Every step forward is added here and updates the sections above.
 
 | Date | Progress | Cell |
 |---|---|---|
+| 2026-11-30 | Faces, clothes and walls with their textures (only the levels shown are kept); the card kept awake, what is drawn into kept on it, submissions prepared while one is sent | 15–16.5 fps with `-Fast` (14–15 before, the same evening) |
 | 2026-11-30 | Videos with F6; 1.2 GB less shared memory and a floor under it, for scene cuts; no motion blur with `-Fast` | unchanged |
 | 2026-11-30 | Upload buffers in blocks and texture eviction: 0 hangs in 18 runs at full speed, VRAM within its limit; 540p + FSR measured | 14–16 / 15–17 fps |
 | 2026-11-30 | VIx-dev's code becomes the repository's default; credits and contribution guide; README in English | unchanged |
