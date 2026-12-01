@@ -170,10 +170,10 @@ rate. Turn it off in F1.
 
 Off unless asked for. It needs two more of AMD's files, which a script gets from AMD's
 GitHub and checks (about 28 MB; AMD's license is saved beside them). Put them with the
-upscaler's, in the folder `VICTORY_FIDELITYFX_DIR` names or `targeteleaseidelityfx`:
+upscaler's, in the folder `VICTORY_FIDELITYFX_DIR` names or `target\release\fidelityfx`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\get-amd-fsr.ps1 -To 'targeteleaseidelityfx'
+powershell -ExecutionPolicy Bypass -File scripts\get-amd-fsr.ps1 -To 'target\release\fidelityfx'
 ```
 
 In the cell the game ran at 16.1 fps with it and 16.7 without (one run each), and about twice
