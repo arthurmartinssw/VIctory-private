@@ -2,7 +2,7 @@
 //! and what the process plays, until its standard input ends (the game ended
 //! it, or is gone). H.264 and AAC, made by the card's encoder where Windows
 //! has one. The picture is the one the desktop shows, copied on the card; a
-//! frame is stored as it comes, at most [`MOST_FPS`] a second.
+//! frame is stored as it comes, at most some 70 a second.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -31,7 +31,10 @@ fn main() {
 #[cfg_attr(not(windows), allow(dead_code))]
 const SECOND: i64 = 10_000_000;
 #[cfg_attr(not(windows), allow(dead_code))]
-const MOST_FPS: i64 = 30;
+const FPS: i64 = 30;
+/// The least time between stored frames: generated ones of 30 fps come 8 to 33 ms apart.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LEAST: i64 = SECOND / 70;
 
 /// Where a packet of `frames` sound frames belonging at `at` goes after
 /// `written` ones: the silence before it and how many of its first frames are
@@ -73,7 +76,7 @@ mod recorder {
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     use windows::core::{GUID, HSTRING, Interface, factory};
 
-    use super::{MOST_FPS, SECOND, place};
+    use super::{FPS, LEAST, SECOND, place};
 
     type Done<T> = Result<T, Box<dyn Error>>;
 
@@ -141,8 +144,7 @@ mod recorder {
     impl Video {
         fn frame(&mut self, writer: &IMFSinkWriter, frame: &Direct3D11CaptureFrame) -> Done<()> {
             let at = frame.SystemRelativeTime()?.Duration;
-            // (A little less than the least time apart: frames come unevenly.)
-            if self.first.is_some() && at < self.last + SECOND / MOST_FPS * 8 / 10 {
+            if self.first.is_some() && at < self.last + LEAST {
                 return Ok(());
             }
             let area = client(self.window)?;
@@ -179,7 +181,7 @@ mod recorder {
                 self.context.CopySubresourceRegion(&to, on_card.GetSubresourceIndex()?, 0, 0, 0, &from, 0, Some(&piece));
                 buffer.SetCurrentLength(buffer.GetMaxLength()?)?;
                 sample.SetSampleTime(at - *self.first.get_or_insert(at))?;
-                sample.SetSampleDuration(SECOND / MOST_FPS)?;
+                sample.SetSampleDuration(SECOND / FPS)?;
                 writer.WriteSample(self.stream, &sample)?;
             }
             self.last = at;
@@ -316,7 +318,7 @@ mod recorder {
 
             let picture = [
                 (&MF_MT_FRAME_SIZE, pair(size.0, size.1)),
-                (&MF_MT_FRAME_RATE, pair(MOST_FPS as u32, 1)),
+                (&MF_MT_FRAME_RATE, pair(FPS as u32, 1)),
                 (&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1)),
             ];
             let progressive = (&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);

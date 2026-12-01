@@ -3,8 +3,9 @@
 #     -Build     builds victory.exe first
 #     -Prepare   translates the shaders and makes the known pipelines, and plays nothing (once per build or driver)
 #     -Fast      a 960x540 scene upscaled by AMD's FSR, without motion blur (amd_fidelityfx_upscaler_dx12.dll, in VICTORY_FIDELITYFX_DIR)
+#     -FrameGen  with -Fast: AMD's FSR 3 makes a frame between every two (get-amd-fsr.ps1 -To <VICTORY_FIDELITYFX_DIR> first); more delay on the controls
 #     -Controller a controller alone
-param([Parameter(Mandatory)][string]$Game, [Parameter(Mandatory)][string]$Data, [switch]$Build, [switch]$Prepare, [switch]$Fast, [switch]$Controller)
+param([Parameter(Mandatory)][string]$Game, [Parameter(Mandatory)][string]$Data, [switch]$Build, [switch]$Prepare, [switch]$Fast, [switch]$FrameGen, [switch]$Controller)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 $exe = Join-Path $repo 'target\release\victory.exe'   # the driver keeps what it compiles by this path
@@ -33,6 +34,7 @@ if ($Prepare) {
     exit $LASTEXITCODE
 }
 if ($Fast) { $env:VICTORY_PC_FSR = '1'; $env:VICTORY_DLSS_MODE = 'performance'; $env:VICTORY_MOTION_BLUR = '0' }
+if ($Fast -and $FrameGen) { $env:VICTORY_FSR_FRAMEGEN = '1'; $env:VICTORY_FRAMEGEN_X = '2' }
 if (-not $Controller) { $env:VICTORY_MNK = '1' }
 $env:VICTORY_D3D12_DRED = 'faults'   # a hang of the card says in the log what it read
 $env:VICTORY_LOG_FILE = Join-Path $Data 'play.log'

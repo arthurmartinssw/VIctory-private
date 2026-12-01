@@ -82,11 +82,11 @@ in the cell.
 | Works | Has problems | Does not work yet |
 |---|---|---|
 | Boot, menus, video with sound | Low-detail models in the first seconds after a cut | Ray tracing |
-| Opening cutscene | Device hang in the opening (worked around) | Frame generation (the base only has it with DLSS) |
+| Opening cutscene | Device hang in the opening (worked around) | |
 | Prologue: cell and prison, with the character under control | Dark interiors (no ray tracing) | |
 | Mouse, keyboard and controller | | |
 | On-screen resource usage | | |
-| Recording videos (F6) | | |
+| Recording videos (F6) | Frame generation (`-FrameGen`): frames break up where the game is below about 10 fps | |
 
 ## How to run
 
@@ -135,6 +135,7 @@ powershell -ExecutionPolicy Bypass -File scripts\play-vix.ps1 -Game 'D:\dump\gam
 |---|---|
 | (none) | mouse and keyboard, 1280 × 720 scene |
 | `-Fast` | 960 × 540 scene upscaled by AMD's FSR, without motion blur: 1 to 2 fps more, a softer picture |
+| `-Fast -FrameGen` | AMD's FSR 3 also makes a frame between every two; see below |
 | `-Controller` | controller only |
 | `-Build` | builds first |
 
@@ -165,11 +166,27 @@ In the upper left corner: `FPS 14.2  CPU 80%  GPU 85%  VRAM 6.9/6.6  RAM 14.0/16
 VRAM is what the game uses and what Windows grants it; going past the limit lowers the frame
 rate. Turn it off in F1.
 
+### Frame generation
+
+Off unless asked for. It needs two more of AMD's files, which a script gets from AMD's
+GitHub and checks (about 28 MB; AMD's license is saved beside them). Put them with the
+upscaler's, in the folder `VICTORY_FIDELITYFX_DIR` names or `targeteleaseidelityfx`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\get-amd-fsr.ps1 -To 'targeteleaseidelityfx'
+```
+
+In the cell the game ran at 16.1 fps with it and 16.7 without (one run each), and about twice
+as many were shown (the on-screen usage says `FPS 16.0 FG 32`; videos held 25 to 29 different
+ones a second). The controls answer later, as each frame waits for the next. With the camera or
+a person moving fast, edges of arms and hair break up, the more the lower the frame rate (bad
+at 8 fps, in the opening), and the black bars of cutscenes get faint smears. 7 runs, no hang.
+
 ### Recording videos
 
 **F6** starts a video and F6 again ends it; closing the game ends it too. The files are in
-`Videos\VIx-dev`: MP4 (H.264 and AAC), at most 30 pictures a second, about 35 MB a minute in
-the cell. While it records, Windows draws a yellow border around the window, which is not in
+`Videos\VIx-dev`: MP4 (H.264 and AAC), at most about 70 pictures a second, 35 MB a minute in the
+cell (twice that with frame generation). While it records, Windows draws a yellow border around the window, which is not in
 the video.
 
 `vix-record.exe` makes them, a process of its own that uses the card's video encoder, so a
@@ -294,6 +311,8 @@ On top of VIctory-NVIDIA:
   not end the game. With the base's `VICTORY_CARD_CPU_HEAP=1` the peak is over 1 GB lower.
 - **Constants of lists on the card** come from the pool of scratch buffers, so that their
   memory stays mapped.
+- **Frame generation with AMD's own upscaling** on RX 7000 cards (`VICTORY_FSR_FRAMEGEN=1` with
+  `VICTORY_PC_FSR=1`); the base allowed it with DLSS or an RX 9000 only.
 - **Videos** with F6 (`apps/vix-record`).
 - **No motion blur** with `-Fast` (`VICTORY_MOTION_BLUR=0`, after VIctory-NVIDIA-Hybrid).
 - **On-screen usage** of FPS, CPU, GPU, VRAM and RAM.
@@ -346,6 +365,7 @@ Every step forward is added here and updates the sections above.
 
 | Date | Progress | Cell |
 |---|---|---|
+| 2026-11-30 | AMD's frame generation (`-FrameGen`, off by default): about 30 fps shown in the cell | 16 fps, 32 shown |
 | 2026-11-30 | Faces, clothes and walls with their textures (only the levels shown are kept); the card kept awake, what is drawn into kept on it, submissions prepared while one is sent | 15–16.5 fps with `-Fast` (14–15 before, the same evening) |
 | 2026-11-30 | Videos with F6; 1.2 GB less shared memory and a floor under it, for scene cuts; no motion blur with `-Fast` | unchanged |
 | 2026-11-30 | Upload buffers in blocks and texture eviction: 0 hangs in 18 runs at full speed, VRAM within its limit; 540p + FSR measured | 14–16 / 15–17 fps |

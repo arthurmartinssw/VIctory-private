@@ -456,7 +456,9 @@ pub fn init(asked: &Asked) -> Available {
     // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
     // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
     // `Asked::fit_console` keeps Series S at quality.
-    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
+    // (With the PC's FidelityFX upscaling it is switched on after it, [`enable_host_fsr4`].)
+    let pc_fsr = std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1");
+    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested() && !pc_fsr;
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
@@ -1181,7 +1183,7 @@ pub fn fsr4_requested() -> bool {
 /// Prepares the AMD presentation path after the host FidelityFX upscaler
 /// has been validated on the selected device.
 pub fn enable_host_fsr4(dir: &Path) -> bool {
-    fsr::ml_requested() && fsr::init(dir)
+    fsr::asked_from_env() && fsr::init(dir)
 }
 
 pub fn serving() -> bool {

@@ -400,7 +400,7 @@ pub fn run(
         asked.mode,
     );
     if pc_fsr {
-        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+        println!("upscaling      PC FidelityFX; frame generation {}", if pc_fg4 { "requested" } else { "off" });
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");
