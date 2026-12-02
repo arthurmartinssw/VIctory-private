@@ -6393,6 +6393,7 @@ mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod uav_pool;
+mod card_pool;
 mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -16007,6 +16008,10 @@ impl Host {
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // 32 to 256 KiB: placed with others (`card_pool`), not 256 KiB of the card each.
+        if let Some(placed) = card_pool::buffer(self, size) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
