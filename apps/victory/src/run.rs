@@ -733,6 +733,14 @@ pub fn run(
     // 30, and a frame that ran past 33.3 ms waited for the next tick of
     // that clock: the present locked at 66.7 ms while the frame was ~30 ms
     // of work.
+    // The title's LOD and culling settings (VICTORY_LOD_SCALE,
+    // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
     #[cfg(windows)]
     if execute {
         use victory_loader::frame_rate::{
