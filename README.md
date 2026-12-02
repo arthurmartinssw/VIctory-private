@@ -68,8 +68,8 @@ Every number in this README was measured on this machine.
 | Opening cutscene | 4 to 14 fps | 4 to 14 fps |
 | Cell (prologue), standing at the window | 14 to 15.5 fps | **15 to 16.5 fps**; 14 to 15 the same evening without the new settings |
 | Prison, walking (before the memory changes of 2026-11-30) | 11 to 17 fps | not measured |
-| Bank robbery | not tested | reached on 2026-11-30, then ran out of shared memory at a cut; not played again since the fix |
-| Open world | **not tested** | **not tested** |
+| Bank robbery | not tested | played through on 2026-11-30: 4.5 to 11 fps, stutters |
+| Open world: boat, swamp, camp, up to the plane | not tested | played on 2026-11-30: 12 to 18 fps; the camp, 25 minutes in, 2 to 7 fps (issue 7) |
 | Device hang in the opening | **0 of 10** runs | **0 of 18** runs |
 
 Resource use in the cell with `-Fast`: 5.7 to 5.9 GB of VRAM (Windows grants 6.2 to 6.6), 3.3
@@ -83,10 +83,11 @@ in the cell.
 |---|---|---|
 | Boot, menus, video with sound | Low-detail models in the first seconds after a cut | Ray tracing |
 | Opening cutscene | Device hang in the opening (worked around) | |
-| Prologue: cell and prison, with the character under control | Dark interiors (no ray tracing) | |
+| Prologue to the plane, 35 minutes without a crash | Dark interiors (no ray tracing) | |
 | Mouse, keyboard and controller | | |
 | On-screen resource usage | | |
-| Recording videos (F6) | Frame generation (`-FrameGen`): frames break up where the game is below about 10 fps | |
+| Recording videos (F6) | Frame generation (`-FrameGen`): edges break up where the game is below about 10 fps | |
+| | Long sessions: the card's memory passes its limit (issue 7) | |
 
 ## How to run
 
@@ -152,13 +153,27 @@ pipelines by the program's path.
 |---|---|---|---|---|
 | W A S D | move | | Mouse | camera |
 | Shift, Enter | A | | Right / left button | LT (aim) / RT (fire) |
-| R, Backspace | B | | Middle button, H | right stick click |
+| R, Backspace | B (prompts show R) | | Middle button, H | right stick click |
 | Space, X | X | | Ctrl, G | left stick click |
 | F, Y | Y | | Q / E | LB / RB |
 | Esc | Menu | | Tab, V | View |
 | Arrow keys | D-pad | | F9 | release or capture the mouse |
 | F1 | settings | | `[` and `]` | mouse speed |
 | F6 | start or end a video | | | |
+
+Prompts name the mouse buttons: `LMB` for RT, `RMB` for LT. On foot, not aiming, the left
+button pressed again within 450 ms also presses B: the quick events that ask for a button to be
+pressed again and again take the left button, as on PC.
+
+Flying (as pilot of a plane or helicopter):
+
+| Key | Does |
+|---|---|
+| W / S | throttle up / down (RT / LT) |
+| A / D | rudder (LB / RB) |
+| Arrow keys, or numpad 8, 2 (or 5), 4, 6 | left stick: pitch and roll, coming in over a third of a second |
+| I J K L | camera (right stick) |
+| Left button | A (fire) |
 
 ### On-screen usage
 
@@ -182,6 +197,12 @@ ones a second). The controls answer later, as each frame waits for the next. Wit
 a person moving fast, edges of arms and hair break up, the more the lower the frame rate (bad
 at 8 fps, in the opening), and the black bars of cutscenes get faint smears. 7 runs, no hang.
 
+Until 2026-12-02 trees came and went, and the picture changed brightness, in every other
+frame (43 to 47 % of the frames of a boat ride flashed): the game's scene was given to AMD's
+generator as the picture without the interface, and generated frames came out of it as another
+picture. It is no longer given (`VICTORY_FRAMEGEN_HUDLESS=1` gives it again): 0.2 to 0.8 %, as
+without frame generation, and the map and texts stay still.
+
 ### Recording videos
 
 **F6** starts a video and F6 again ends it; closing the game ends it too. The files are in
@@ -197,12 +218,12 @@ Videos show the game: keep them out of this repository.
 
 ## Tests
 
-Automated tests (`cargo test`), 2026-11-30:
+Automated tests (`cargo test`), 2026-12-02:
 
 | Module | Result |
 |---|---|
 | `victory-gpu` (on one thread) | 924 pass, 1 fails (`every_switch_of_the_translator_is_in_the_key`, which already fails in the base); `places_written_after_sending_are_learned` fails in some runs of all and passes in others or alone: it finds an address another test marked |
-| Other modules (`victory-hle`, `victory-core`, `victory-game`, `victory`) | no failures, on the evening of 2026-11-29 |
+| `victory-hle`, `victory-core`, `victory-game` | no failures; `xmem::a_read_by_range_waits_only_for_a_remapping_that_meets_it` (it times threads) failed once of two |
 | `cargo xtask policy` | reports 1 file, `heap_sites/frame_users.rs`, which comes from the base and was not changed |
 
 Automated runs: the game starts, skips the cutscenes with Enter and closes by itself, almost
@@ -214,6 +235,7 @@ always after 2 min 15 s.
 | The same with `VICTORY_CARD_CPU_HEAP=1`: `-Fast` 16 times, default once | 17 | 1 |
 | The same, and the constants of lists on the card from a pool, all `-Fast` | 12 | **0** |
 | The same with the settings of the night of 2026-11-30 (the default now), all `-Fast` | 18 (10 of them with one more setting changed) | **0** |
+| Texture blocks of 16 MiB (64 before), `-Fast`: rides of about 5 minutes from a save, through the cutscenes and onto the boat (2 with frame generation, 4 with one setting changed) | 9 | **0** |
 | `-Fast` short of memory on purpose (`VICTORY_SHARED_FLOOR_MB=2800`), recording a video: over 65,000 windows refused, no error, the picture as usual | 1 | **0** |
 | All CPU buffers in blocks (`VICTORY_BUFFER_POOL=1`), with and without eviction | 18 | **0** |
 | Former stable mode (`VICTORY_SPARE_OPEN=1` and its earlier version), about 20% slower | 17 | **0** |
@@ -258,6 +280,14 @@ prologue's cell and no further.
    is what limits the frame rate.
 6. **540p with FSR** gains only 1 to 2 fps in the cell, as the CPU limits the rest, and some
    distant textures arrive later.
+7. **The card's memory grows in long sessions**: in a session of 35 minutes it went from 5.9 to
+   6.8 GB and passed Windows' limit (6.6) after about 25: the card then took 130 to 560 ms a
+   frame instead of 45 (2 to 7 fps in the camp). Textures were only 1.1 to 1.5 GB of it; what
+   grew is outside them (probably the driver's pipelines and render targets). Texture blocks of 16 MiB
+   give back about 200 MB; the rest is not found yet. Restarting the game starts it low again.
+8. **Textures are let go and made again all the time**: the card is always over the line
+   textures are kept under, so whatever was not drawn for 1.5 to 15 s goes (289,000 in the
+   35 minutes, of which 191,000 came back). Some of the flicker on foliage may come from it.
 
 ## On other machines
 
@@ -316,7 +346,10 @@ On top of VIctory-NVIDIA:
 - **Videos** with F6 (`apps/vix-record`).
 - **No motion blur** with `-Fast` (`VICTORY_MOTION_BLUR=0`, after VIctory-NVIDIA-Hybrid).
 - **On-screen usage** of FPS, CPU, GPU, VRAM and RAM.
-- **Keys** laid out as on PC, and quick taps that are not lost at low frame rates.
+- **Keys** laid out as on PC, and quick taps that are not lost at low frame rates; quick
+  events on the left button; keys of their own for flying.
+- **Texture blocks of 16 MiB** instead of 64: an empty block goes back sooner, about 200 MB
+  less on the card.
 - **AMD's FSR** at any scale on the Series S profile as well.
 - **Diagnostics**: the address read and the stopped lists when the card hangs, in every
   build, and a census of the card's memory (`VICTORY_ALLOC_CENSUS=1`).
@@ -365,6 +398,8 @@ Every step forward is added here and updates the sections above.
 
 | Date | Progress | Cell |
 |---|---|---|
+| 2026-12-02 | Frame generation no longer makes trees flash; quick events on the left button, keys for flying; texture blocks of 16 MiB | unchanged |
+| 2026-11-30 | Played from the cell through the bank and the boat to the plane, 35 minutes without a crash | 15–16.5 fps |
 | 2026-11-30 | AMD's frame generation (`-FrameGen`, off by default): about 30 fps shown in the cell | 16 fps, 32 shown |
 | 2026-11-30 | Faces, clothes and walls with their textures (only the levels shown are kept); the card kept awake, what is drawn into kept on it, submissions prepared while one is sent | 15–16.5 fps with `-Fast` (14–15 before, the same evening) |
 | 2026-11-30 | Videos with F6; 1.2 GB less shared memory and a floor under it, for scene cuts; no motion blur with `-Fast` | unchanged |
