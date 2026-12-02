@@ -753,8 +753,12 @@ pub(crate) fn before_present(
     }
     let Some(ffx) = FFX.get() else { return };
     // (Taken at every present: the copies of a texture not presented go.)
+    // Series S (two planes): the scene plane as the colour without the interface made
+    // every generated frame a different picture (trees gone or moved, another brightness):
+    // 43 to 47 % of the frames flashed in the boat run, 0.2 to 0.8 % without it, as with
+    // no frame generation. So only with `VICTORY_FRAMEGEN_HUDLESS=1`.
     let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
-        Some((base.0.clone(), base.1))
+        std::env::var("VICTORY_FRAMEGEN_HUDLESS").is_ok_and(|v| v.trim() == "1").then(|| (base.0.clone(), base.1))
     } else if super::hudless_wanted() {
         super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
     } else {
