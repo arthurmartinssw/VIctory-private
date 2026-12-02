@@ -156,7 +156,18 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    controls.iter().map(|&control| key_label(fallback_key(control))).collect()
+    // With the mouse on, its buttons are the triggers.
+    static MOUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mouse = *MOUSE.get_or_init(|| std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1"));
+    controls.iter().map(|&control| control_label(control, mouse)).collect()
+}
+
+fn control_label(control: PadControl, mouse: bool) -> Option<&'static str> {
+    match control {
+        PadControl::LeftTrigger if mouse => Some("RMB"),
+        PadControl::RightTrigger if mouse => Some("LMB"),
+        _ => key_label(fallback_key(control)),
+    }
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -577,6 +588,9 @@ mod tests {
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
         assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
         assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(super::control_label(C::B, true), Some("R"));
+        assert_eq!(super::control_label(C::RightTrigger, true), Some("LMB"));
+        assert_eq!(super::control_label(C::RightTrigger, false), Some("C"));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -879,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn the_enter_key_labels_the_a_button_and_backspace_the_b_button() {
+    fn the_enter_key_labels_the_a_button_and_r_the_b_button() {
         let only = |wanted: char| {
             move |character: char| {
                 if character == wanted {
@@ -891,10 +905,10 @@ mod tests {
         };
 
         let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
-        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
+        let r = key_caps(&icon_movie(&known_icons()), &only('R')).unwrap();
 
         redrawn_only(&enter, |id| id / 100 == 30);
-        redrawn_only(&backspace, |id| id / 100 == 31);
+        redrawn_only(&r, |id| id / 100 == 31);
         assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
         assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));

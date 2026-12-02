@@ -129,7 +129,7 @@ const POLL: Duration = Duration::from_millis(8);
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
 /// where a US keyboard has them ([`pad_key`]): the same keys under the
 /// fingers on every layout (Z/Q/S/D on AZERTY).
-/// Extra ones where PC players expect them: Space (X), R (B), F (Y), V (View), LShift/RShift (A), LCtrl/RCtrl (L3).
+/// Extra ones where PC players expect them: Space (X), Backspace (B), F (Y), V (View), LShift/RShift (A), LCtrl/RCtrl (L3).
 const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (fallback_key(PadControl::Menu), MENU),
     (fallback_key(PadControl::View), VIEW),
@@ -148,7 +148,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (0x20, X),           // Space
     (b'F', Y),
     (b'V', VIEW),
-    (b'R', B),           // Reload / Back
+    (0x08, B),           // Backspace: back in menus
     (0xA0, A),           // LShift
     (0xA1, A),           // RShift
     (0xA2, LEFT_STICK),  // LCtrl
@@ -437,6 +437,9 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         }
     };
     let on = |control| on_key(fallback_key(control));
+    if seat == VehicleSeat::AircraftPilot {
+        return pilot(&on_key);
+    }
     let driving = seat == VehicleSeat::Driver;
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -466,6 +469,39 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
         right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
     }
+}
+
+/// The keys in an aircraft's pilot seat, as on PC: W and S throttle up and down (the triggers), A
+/// and D turn the rudder (the shoulder buttons), and the arrows or the number pad's 8, 2 (or 5), 4
+/// and 6 tilt it (the left stick; up is nose down), with no direction pad.
+fn pilot(on_key: &dyn Fn(u8) -> f32) -> PadState {
+    const ARROWS: std::ops::RangeInclusive<u8> = 0x25..=0x28;
+    let either = |keys: &[u8]| keys.iter().fold(0.0_f32, |v, &k| v.max(on_key(k)));
+    let mut buttons = FALLBACK_BUTTONS
+        .iter()
+        .filter(|&&(vk, _)| !ARROWS.contains(&vk) && on_key(vk) != 0.0)
+        .fold(0, |all, (_, bit)| all | bit);
+    for (key, bit) in [(b'A', LEFT_SHOULDER), (b'D', RIGHT_SHOULDER)] {
+        if on_key(key) != 0.0 {
+            buttons |= bit;
+        }
+    }
+    PadState {
+        buttons,
+        left_trigger: either(&[b'S', b'Z']),
+        right_trigger: either(&[b'W', b'C']),
+        left_x: either(&[0x27, 0x66]) - either(&[0x25, 0x64]),
+        left_y: either(&[0x26, 0x68]) - either(&[0x28, 0x62, 0x65]),
+        right_x: on_key(b'L') - on_key(b'J'),
+        right_y: on_key(b'I') - on_key(b'K'),
+    }
+}
+
+/// `held` a step of 8 ms nearer `wanted`: full tilt in about a third of a second, so that a tap on
+/// a key is a small correction, also at low frame rates.
+fn tilted(held: (f32, f32), wanted: (f32, f32)) -> (f32, f32) {
+    let step = |held: f32, wanted: f32| held + (wanted - held).clamp(-0.025, 0.025);
+    (step(held.0, wanted.0), step(held.1, wanted.1))
 }
 
 /// Mouse look for a title that reads only the gamepad: the captured mouse's
@@ -807,6 +843,12 @@ struct State {
     /// reading, and when: held until it does, for [`LATCH_US`] at most (a tap
     /// between two frames of a slow title would go unseen).
     pressed: Option<(PadState, u64)>,
+    /// The buttons of the last reading the title took, and which of them were let go since: told
+    /// as up once, or fast presses on one button would look like one long one to a slow title.
+    seen: u32,
+    let_go: u32,
+    /// The left stick in an aircraft ([`tilted`]).
+    tilt: (f32, f32),
 }
 
 pub struct Hub {
@@ -857,6 +899,9 @@ impl Hub {
                 look: MouseLook::default(),
                 shown_input: [false; PADS],
                 pressed: None,
+                seen: 0,
+                let_go: 0,
+                tilt: (0.0, 0.0),
             }),
             returned: Condvar::new(),
         }));
@@ -958,7 +1003,18 @@ impl State {
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
-        let base_fallback = self.latched(merged(fallback_for_seat(&keys, overlay.seat), overlay.pad), now);
+        let mut sample = fallback_for_seat(&keys, overlay.seat);
+        if overlay.seat == VehicleSeat::AircraftPilot {
+            self.tilt = tilted(self.tilt, (sample.left_x, sample.left_y));
+            (sample.left_x, sample.left_y) = self.tilt;
+        } else {
+            self.tilt = (0.0, 0.0);
+        }
+        let mut overlay = overlay;
+        let mouse_and_keys = merged(sample, overlay.pad);
+        self.let_go |= self.seen & !mouse_and_keys.buttons;
+        overlay.pad.buttons &= !self.let_go;
+        let base_fallback = self.latched(mouse_and_keys, now);
         if one_pad {
             let pad = pads
                 .into_iter()
@@ -1023,7 +1079,7 @@ impl State {
         let was = self.pressed.take().filter(|&(_, at)| now.saturating_sub(at) <= LATCH_US);
         let (held, at) = was.unwrap_or_default();
         let held = PadState {
-            buttons: pad.buttons | held.buttons,
+            buttons: (pad.buttons | held.buttons) & !self.let_go,
             left_trigger: pad.left_trigger.max(held.left_trigger),
             right_trigger: pad.right_trigger.max(held.right_trigger),
             ..pad
@@ -1216,6 +1272,11 @@ extern "system" fn current_reading(
     let mut state = hub.state();
     if kind & GAMEPAD_KIND != 0 {
         state.pressed = None;
+        state.let_go = 0;
+        state.seen = match state.slots[FALLBACK].history.back().map(|r| &r.value) {
+            Some(Value::Pad(pad)) => pad.buttons,
+            _ => 0,
+        };
     }
     let newest = |i: usize| {
         state.slots[i]
@@ -2004,6 +2065,9 @@ fn overlay_mouse_mapping(
             }
             (buttons, 0.0, 0.0)
         }
+    } else if seat == VehicleSeat::AircraftPilot {
+        // The throttle is on W and S: the left button fires.
+        (mmb_btn | if lmb { A } else { 0 }, 0.0, 0.0)
     } else {
         (
             mmb_btn,
@@ -2011,6 +2075,22 @@ fn overlay_mouse_mapping(
             if lmb { 1.0 } else { 0.0 },
         )
     }
+}
+
+/// Quick events ask for B again and again: the left button pressed a second time within this long,
+/// on foot and not aiming, presses it too (one press shoots, as before).
+const MASH_US: u64 = 450_000;
+
+/// Whether the left button, `down` now, is being pressed again and again; `presses`: when it last
+/// went down, and whether this press is one of those.
+fn mashing(presses: &mut (u64, bool, bool), down: bool, may: bool, now: u64) -> bool {
+    let (last, was, quick) = *presses;
+    if down && !was {
+        *presses = (now, true, may && last != 0 && now.saturating_sub(last) <= MASH_US);
+    } else {
+        *presses = (last, down, quick && down);
+    }
+    presses.2 && may
 }
 
 fn phase_ready(
@@ -2674,6 +2754,8 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         shim_slots: [bool; PADS],
         mouse: MouseState,
+        /// The left button's presses ([`super::mashing`]).
+        mash: (u64, bool, bool),
         menu_pad: menu_pad::MenuPad,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
@@ -2779,7 +2861,10 @@ mod host {
                 let lmb = lmb_down && !super::SWALLOW_LMB.load(Ordering::Relaxed);
                 let rmb = GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0;
                 let mmb = GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0;
-                super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb)
+                let (buttons, lt, rt) = super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                let may = seat == VehicleSeat::None && !rmb && !wheel_active;
+                let mash = super::mashing(&mut self.mash, lmb, may, super::now());
+                (buttons | if mash { B } else { 0 }, lt, rt)
             };
             let wheel = {
                 let mut ws = super::lock(&super::WHEEL_STATE);
@@ -4235,7 +4320,7 @@ mod tests {
             overlay_mouse_mapping(VehicleSeat::Driver, true, true, true, false),
             (0, 0.0, 0.0)
         );
-        // Passenger / None / AircraftPilot keep RMB -> LT, LMB -> RT.
+        // Passenger / None keep RMB -> LT, LMB -> RT; a pilot's LMB fires (A).
         assert_eq!(
             overlay_mouse_mapping(VehicleSeat::Passenger, false, true, true, false),
             (0, 1.0, 1.0)
@@ -4246,19 +4331,52 @@ mod tests {
         );
         assert_eq!(
             overlay_mouse_mapping(VehicleSeat::AircraftPilot, false, true, true, true),
-            (RIGHT_STICK, 1.0, 1.0)
+            (RIGHT_STICK | A, 0.0, 0.0)
         );
 
-        // AircraftPilot keeps stock VIctory flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
+        // AircraftPilot: W/S throttle, A/D rudder, arrows and the number pad tilt.
         let pilot = fallback_for_seat(&keys, VehicleSeat::AircraftPilot);
-        assert_eq!(pilot, on_foot);
-        let pilot_pitch_down = fallback_for_seat(
-            &[key(b'S'), key(b'Z'), key(b'C')],
-            VehicleSeat::AircraftPilot,
-        );
-        assert_eq!(pilot_pitch_down.left_y, -1.0);
-        assert_eq!(pilot_pitch_down.left_trigger, 1.0);
-        assert_eq!(pilot_pitch_down.right_trigger, 1.0);
+        assert_eq!((pilot.right_trigger, pilot.left_trigger, pilot.left_y), (1.0, 0.0, 0.0));
+        let turning = fallback_for_seat(&[key(b'S'), key(b'A'), key(0x28), key(0x66)], VehicleSeat::AircraftPilot);
+        assert_eq!((turning.left_trigger, turning.left_x, turning.left_y), (1.0, 1.0, -1.0));
+        assert_eq!(turning.buttons, LEFT_SHOULDER, "no direction pad");
+        // A tap tilts a little, holding it all the way.
+        let tap = tilted((0.0, 0.0), (1.0, 0.0));
+        assert!(tap.0 > 0.0 && tap.0 < 0.1);
+        assert_eq!((0..60).fold((0.0, 0.0), |t, _| tilted(t, (1.0, -1.0))), (1.0, -1.0));
+    }
+
+    #[test]
+    fn the_left_button_pressed_again_and_again_presses_b() {
+        let mut presses = (0, false, false);
+        let t = 10_000_000;
+        assert!(!mashing(&mut presses, true, true, t), "one press shoots alone");
+        assert!(!mashing(&mut presses, false, true, t + 80_000));
+        assert!(mashing(&mut presses, true, true, t + 200_000));
+        assert!(mashing(&mut presses, true, true, t + 280_000), "until let go");
+        assert!(!mashing(&mut presses, false, true, t + 300_000));
+        assert!(!mashing(&mut presses, true, false, t + 400_000), "not while aiming");
+        assert!(!mashing(&mut presses, false, true, t + 500_000));
+        assert!(!mashing(&mut presses, true, true, t + 2_000_000), "a press on its own");
+    }
+
+    /// A button pressed again before a slow title looked is up once between.
+    #[test]
+    fn fast_presses_are_told_apart() {
+        let (hub, host) = fake_with(true);
+        let mut seen = Vec::new();
+        // (The second, let go, falls between two of the title's looks.)
+        for (keys, looked) in [(vec![key(b'F')], true), (vec![], false), (vec![key(b'F')], true), (vec![key(b'F')], true)] {
+            host.lock().unwrap().keys = keys;
+            hub.poll();
+            if !looked {
+                continue;
+            }
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            seen.push(pad(r).buttons);
+            release(r);
+        }
+        assert_eq!(seen, [Y, 0, Y]);
     }
 
     #[test]

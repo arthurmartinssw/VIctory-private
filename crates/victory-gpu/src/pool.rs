@@ -27,7 +27,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
-const BLOCK: u64 = 64 << 20;
+// 16 MiB (64 before): in half an hour of play on an 8 GB card 0.5 to 1.1 GB lay free inside texture
+// blocks, which go back to the card only once no texture is left in them.
+const BLOCK: u64 = 16 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -1721,11 +1723,11 @@ mod tests {
         for (gib, without_ripe, with_ripe) in [
             // Without a ripe target: a 32nd of the card, at least STAGING_KEPT (2 since 62c13818).
             (1u64, 2, 12),
-            (8, 4, 12),
-            (12, 6, 12),
-            (16, 8, 12),
-            (24, 12, 12),
-            (32, 16, 16),
+            (4, 8, 12),
+            (8, 16, 16),
+            (12, 24, 24),
+            (24, 48, 48),
+            (32, SPARE_KEPT, SPARE_KEPT),
             (256, SPARE_KEPT, SPARE_KEPT),
         ] {
             let budget = gib << 30;

@@ -73,7 +73,7 @@ pub const fn fallback_key(control: PadControl) -> u8 {
         PadControl::Menu => VK_ESCAPE,
         PadControl::View => VK_TAB,
         PadControl::A => VK_RETURN,
-        PadControl::B => VK_BACK,
+        PadControl::B => b'R',
         PadControl::X => b'X',
         PadControl::Y => b'Y',
         PadControl::Up => VK_UP,
